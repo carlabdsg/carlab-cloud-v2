@@ -22,7 +22,7 @@
     boot: null,
     bundle: null,
     projectId: "",
-    view: "overview",
+    view: "floor",
     search: "",
     stage: "",
     status: "",
@@ -62,6 +62,7 @@
     urgente: "Urgente",
   };
   const NAV = [
+    ["floor", "◉", "Hoy en planta"],
     ["overview", "◈", "Centro de mando"],
     ["projects", "▣", "Autobuses"],
     ["tasks", "☷", "Hojas de ruta"],
@@ -139,11 +140,9 @@
       throw Error("Sesión vencida.");
     }
     if (!r.ok) {
-      const e = await r
-        .json()
-        .catch(() => ({
-          error: "El servidor no respondió. Intenta de nuevo.",
-        }));
+      const e = await r.json().catch(() => ({
+        error: "El servidor no respondió. Intenta de nuevo.",
+      }));
       throw Error(e.error || "No se pudo completar.");
     }
     return binary ? r.blob() : r.json();
@@ -158,6 +157,22 @@
     try {
       const boot = await api("/bootstrap");
       if (ticket !== S.loadId) return;
+      if (!S.boot) {
+        try {
+          const last = JSON.parse(
+            sessionStorage.getItem("auteco:v2:" + boot.user.id) || "null",
+          );
+          if (last) {
+            projectId = last.projectId;
+            if (
+              NAV.some((n) => n[0] === last.view) &&
+              (boot.user.role !== "tecnico" ||
+                ["floor", "model"].includes(last.view))
+            )
+              S.view = last.view;
+          }
+        } catch {}
+      }
       const selected =
         boot.projects.find((p) => p.id === projectId)?.id ||
         boot.projects.find((p) => p.data.status === "activo")?.id ||
@@ -176,9 +191,24 @@
   }
   function shell() {
     const u = S.boot.user;
-    return `<div class="layout"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">OPERACIÓN</div>${NAV.map(([v, i, n], idx) => `${idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`).join("")}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : "Ingeniería · auteco"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+    return `<div class="layout"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">OPERACIÓN</div>${NAV.filter(
+      ([v]) => !isTechnician() || ["floor", "model"].includes(v),
+    )
+      .map(
+        ([v, i, n], idx) =>
+          `${idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${v === "floor" && isTechnician() ? "Mi jornada" : n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`,
+      )
+      .join(
+        "",
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : isTechnician() ? "Técnico · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
+    try {
+      sessionStorage.setItem(
+        "auteco:v2:" + S.boot.user.id,
+        JSON.stringify({ projectId: S.projectId, view: S.view }),
+      );
+    } catch {}
     const oldTop = window.scrollY;
     $("#app").innerHTML = shell();
     if (S.view === "model" && S.bundle)
@@ -199,7 +229,13 @@
           ? r.data.status !== "cancelado"
           : r.data.status === S.status) &&
         (!q ||
-          [r.data.title, r.data.owner, r.folio, r.data.instructions]
+          [
+            r.data.title,
+            assignedName(r),
+            r.data.owner,
+            r.folio,
+            r.data.instructions,
+          ]
             .join(" ")
             .toLowerCase()
             .includes(q)),
@@ -211,12 +247,262 @@
       S.stage,
     )}</select><select id="statusFilter" aria-label="Filtrar estado">${opt("", "Estados activos", S.status)}${options(S.boot.states, S.status)}</select></div>`;
   }
+  function weekStart(value = today()) {
+    const d = new Date(value + "T12:00:00Z");
+    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+    return d.toISOString().slice(0, 10);
+  }
+  function assignedName(task) {
+    return (
+      S.boot.technicians?.find((user) => user.id === task.data.technicianId)
+        ?.nombre ||
+      find(task.data.personId)?.data.title ||
+      task.data.owner ||
+      "Sin asignar"
+    );
+  }
+  function isTechnician() {
+    return S.boot?.user?.role === "tecnico";
+  }
+  function taskCard(task) {
+    const d = task.data,
+      idAttr = 'data-id="' + esc(task.id) + '"';
+    const parts = records("material").filter(
+      (r) =>
+        r.data.taskId === task.id &&
+        !["cancelado", "entregado"].includes(r.data.status),
+    );
+    const progress =
+      {
+        pendiente: 0,
+        programado: 1,
+        en_proceso: 2,
+        bloqueado: 2,
+        inspeccion: 3,
+        liberado: 4,
+      }[d.status] || 0;
+    const actions = [];
+    const open =
+      !["liberado", "cancelado", "inspeccion"].includes(d.status) &&
+      !["archivado", "liberado"].includes(data().status);
+    if (open) {
+      if (["pendiente", "programado", "bloqueado"].includes(d.status))
+        actions.push(
+          btn(
+            d.status === "bloqueado" ? "Reanudar" : "Iniciar",
+            "floor-state",
+            idAttr + ' data-state="en_proceso"',
+            "small primary",
+          ),
+        );
+      if (d.status === "en_proceso")
+        actions.push(
+          btn(
+            "Enviar a calidad",
+            "floor-state",
+            idAttr + ' data-state="inspeccion"',
+            "small primary",
+          ),
+        );
+      if (d.status !== "bloqueado")
+        actions.push(btn("Reportar bloqueo", "floor-block", idAttr, "small"));
+      if (isTechnician())
+        actions.push(btn("＋ Foto", "floor-photo", idAttr, "small"));
+    }
+    actions.push(
+      btn(
+        isTechnician() ? "Ver instrucción" : "Abrir hoja",
+        "floor-open",
+        idAttr,
+        "small",
+      ),
+    );
+    if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
+      actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>HR-${esc(task.folio)} · ${esc(stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}<footer>${actions.join("")}</footer></article>`;
+  }
+  function isCommitted(t) {
+    return (t.data.weekCommitments || "")
+      .split(",")
+      .includes(weekStart(S.weekDate || today()));
+  }
+  function floorView() {
+    const all = records("task"),
+      active = all.filter(
+        (r) => !["liberado", "cancelado"].includes(r.data.status),
+      );
+    const now = today(),
+      due = active.filter((r) => (r.data.start || r.data.end || now) <= now),
+      blocked = active.filter((r) => r.data.status === "bloqueado"),
+      review = active.filter((r) => r.data.status === "inspeccion"),
+      weekly = all.filter(isCommitted);
+    const sets = { today: due, blocked, review, week: weekly, all };
+    const filter = S.floorFilter || "today",
+      chosen = sets[filter] || due;
+    const tabs = [
+      ["today", "Hoy", due],
+      ["blocked", "Bloqueos", blocked],
+      ["review", "En calidad", review],
+      ["week", "Compromiso semanal", weekly],
+      ["all", "Todas", all],
+    ];
+    const released = weekly.filter((t) => t.data.status === "liberado").length;
+    const unit = data();
+    return (
+      heading(
+        isTechnician() ? "Mi jornada" : "Hoy en planta",
+        unit.title
+          ? esc(unit.unit) + " · " + esc(unit.title)
+          : "Actividades asignadas a tu cuenta",
+        isTechnician()
+          ? ""
+          : btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
+      ) +
+      `<section class="shift-summary"><div><small>SEMANA DEL ${esc(fmt(weekStart(S.weekDate || now)).toUpperCase())}</small><h2>${released} de ${weekly.length} actividades liberadas</h2><div class="shift-meter"><i style="width:${weekly.length ? (100 * released) / weekly.length : 0}%"></i></div></div><label>Consultar semana<input type="date" id="weekPicker" value="${esc(S.weekDate || now)}"></label></section>
+      <div class="filter-strip" aria-label="Filtrar actividades">${tabs.map(([key, title, rows]) => btn(title + " <b>" + rows.length + "</b>", "floor-filter", 'data-filter="' + key + '" aria-pressed="' + (key === filter) + '"', key === filter ? "selected" : "")).join("")}</div>
+      <div class="ticket-grid">${chosen
+        .slice(0, S.floorLimit || 24)
+        .map(taskCard)
+        .join("")}</div>` +
+      (chosen.length > (S.floorLimit || 24)
+        ? btn("Ver más actividades", "floor-more", "", "small")
+        : "") +
+      (chosen.length
+        ? ""
+        : noData(
+            filter === "blocked"
+              ? "Sin bloqueos"
+              : filter === "week"
+                ? "Semana sin compromisos"
+                : "Sin actividades en esta vista",
+            filter === "week" && !isTechnician()
+              ? "Desde Todas, pulsa «＋ Semana» en las actividades que quieres comprometer."
+              : "Puedes consultar las tareas de la unidad desde Todas.",
+          ))
+    );
+  }
+  function techDetail(r) {
+    const d = r.data;
+    const files = S.bundle.files.filter((f) =>
+      (d.evidence || []).includes(f.id),
+    );
+    dialog(
+      esc(d.title),
+      `<div class="panel-head">${status(d.status)}<small>HR-${esc(r.folio)}</small></div><h3>Instrucciones</h3><p class="preserve">${esc(d.instructions || "Sin instrucciones adicionales.")}</p><h3>Equipo requerido</h3><p>${esc(d.equipment || "Sin equipo indicado.")}</p><h3>Materiales</h3>${
+        records("material")
+          .filter((m) => m.data.taskId === r.id)
+          .map(
+            (m) =>
+              "<p>" +
+              esc(m.data.title) +
+              " · " +
+              m.data.delivered +
+              " / " +
+              m.data.quantity +
+              " " +
+              esc(m.data.unit) +
+              "</p>",
+          )
+          .join("") || "<p>Sin solicitudes.</p>"
+      }<h3>Evidencias</h3>${files.map(fileRow).join("") || "<p>Sin fotos.</p>"}`,
+    );
+  }
+  async function floorAction(action, b) {
+    const r = find(b.dataset.id);
+    if (action === "floor-more") {
+      S.floorLimit = (S.floorLimit || 24) + 24;
+      render();
+      return;
+    }
+    if (action === "floor-filter") {
+      S.floorLimit = 24;
+      S.floorFilter = b.dataset.filter;
+      render();
+      return;
+    }
+    if (!r) return;
+    if (action === "floor-open") {
+      if (isTechnician()) techDetail(r);
+      else editRecord("task", r);
+      return;
+    }
+    const patch = (changes) =>
+      api("/records/" + r.id, {
+        method: "PATCH",
+        body: { version: r.version, data: changes },
+      });
+    if (action === "floor-block") {
+      const fields =
+        field("reason", "¿Qué impide continuar?", "", {
+          required: true,
+          full: true,
+          type: "textarea",
+        }) +
+        (isTechnician()
+          ? ""
+          : field(
+              "owner",
+              "Quién atenderá el bloqueo",
+              r.data.blockOwner || "Producción",
+              { full: true },
+            )) +
+        '<details class="field full"><summary>Solicitar material para resolverlo</summary>' +
+        field("supply", "Material necesario", "") +
+        field("quantity", "Cantidad", 1, { type: "number", min: 0.01 }) +
+        field("unit", "Unidad de medida", "pieza") +
+        "</details>";
+      dialog("Reportar bloqueo", formWrap(fields), async (fd) => {
+        const changes = {
+          status: "bloqueado",
+          blockReason: fd.get("reason"),
+          ...(isTechnician() ? {} : { blockOwner: fd.get("owner") }),
+        };
+        const supply = fd.get("supply").trim()
+          ? {
+              title: fd.get("supply"),
+              quantity: fd.get("quantity"),
+              unit: fd.get("unit"),
+            }
+          : undefined;
+        await api("/records/" + r.id, {
+          method: "PATCH",
+          body: { version: r.version, data: changes, supply },
+        });
+      });
+      return;
+    }
+    if (action === "floor-photo") {
+      dialog(
+        "Evidencia de " + esc(r.data.title),
+        formWrap(
+          '<label class="field full">Foto del trabajo<input required type="file" name="photo" accept="image/jpeg,image/png,image/webp"></label>',
+        ),
+        async (fd) => {
+          const file = fd.get("photo");
+          await uploadFile(file, "evidence", file.name, "", r.id);
+        },
+      );
+      return;
+    }
+    b.disabled = true;
+    if (action === "floor-commit")
+      await patch({ weekCommitments: weekStart(S.weekDate || today()) });
+    if (action === "floor-state")
+      await patch({ status: b.dataset.state, blockReason: "" });
+    await load();
+    notify(
+      action === "floor-commit"
+        ? "Actividad comprometida para la semana."
+        : "Actividad actualizada.",
+    );
+  }
+
   function taskTable(tasks) {
     return tasks.length
-      ? `<div class="table-wrap"><table><thead><tr><th>Hoja de ruta / actividad</th><th>Etapa</th><th>Responsable</th><th>Programa</th><th>Estado</th><th></th></tr></thead><tbody>${tasks.map((r) => `<tr><td class="title-cell"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><br>${esc(r.data.title)}<div class="muted">${r.data.parentId ? "Subactividad · " : ""}${r.data.hours} h · Peso ${r.data.weight}${r.data.dependencies.length ? " · " + r.data.dependencies.length + " previas" : ""}</div></td><td>${esc(stageName(r.data.stage))}</td><td>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}</td><td class="nowrap ${r.data.end < today() && r.data.status !== "liberado" ? "date-late" : ""}">${fmt(r.data.start)} → ${fmt(r.data.end)}</td><td>${status(r.data.status)}<div class="muted">${esc(r.data.blockReason || "")}</div></td><td>${btn("Abrir", "edit", `data-id="${r.id}"`, "small")}</td></tr>`).join("")}</tbody></table></div>`
+      ? '<div class="ticket-grid">' + tasks.map(taskCard).join("") + "</div>"
       : noData(
           "Sin actividades en esta vista",
-          "Crea una hoja de ruta o ajusta los filtros.",
+          "Ajusta los filtros o crea una hoja de ruta.",
           btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
         );
   }
@@ -397,7 +683,12 @@
           btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
       ) +
       (list.length
-        ? `<div class="table-wrap"><table><thead><tr><th>Solicitud</th><th>Actividad</th><th>Solicitado</th><th>Recibido / Entregado</th><th>Requerido</th><th>Estado</th><th></th></tr></thead><tbody>${list.map((r) => `<tr><td class="title-cell">${esc(r.data.title)}<div class="muted">MAT-${r.folio} · ${esc(r.data.category)} ${r.data.critical ? " · CRÍTICO" : ""}</div></td><td>${esc(find(r.data.taskId)?.data.title || "General de la unidad")}</td><td>${r.data.quantity} ${esc(r.data.unit)}</td><td>${r.data.received} / ${r.data.delivered}</td><td>${fmt(r.data.needed)}</td><td>${status(r.data.status)}</td><td>${btn("Actualizar", "edit", `data-id="${r.id}"`, "small")}</td></tr>`).join("")}</tbody></table></div>`
+        ? `<div class="ticket-grid">${list
+            .map((r) => {
+              const d = r.data;
+              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<footer>${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
+            })
+            .join("")}</div>`
         : noData(
             "Anticipa lo que necesita producción",
             "Registra materiales y equipos antes de iniciar cada actividad.",
@@ -563,6 +854,12 @@
     );
   }
   function view() {
+    if (isTechnician() && !S.bundle)
+      return noData(
+        "Aún no tienes asignaciones",
+        "Tus trabajos aparecerán aquí cuando Producción asigne una tarea a tu cuenta.",
+      );
+    if (S.view === "floor" && S.bundle) return floorView();
     if (S.view === "projects") return projects();
     if (!S.bundle) return projects();
     const views = {
@@ -651,7 +948,13 @@
           await load();
           notify("Guardado correctamente.");
         } catch (error) {
-          $("#formError").textContent = error.message;
+          if ($("#formError")) $("#formError").textContent = error.message;
+          else
+            notify(
+              "Cambios guardados. Error al actualizar la vista: " +
+                error.message,
+              true,
+            );
           button.disabled = false;
         } finally {
           S.busy = false;
@@ -704,6 +1007,18 @@
             (s) => s !== "liberado" || S.boot.canValidate,
           ),
         }) +
+        field("technicianId", "Cuenta técnica · Mi jornada", d.technicianId, {
+          items: [
+            ["", "Seleccionar cuenta"],
+            ...(S.boot.technicians || []).map((u) => [u.id, u.nombre]),
+          ],
+          full: true,
+        }) +
+        field(
+          "blockOwner",
+          "Responsable de resolver el bloqueo",
+          d.blockOwner || "",
+        ) +
         field("personId", "Personal asignado", d.personId, {
           items: [
             ["", "Sin asignar"],
@@ -1026,7 +1341,7 @@
           : payload,
       });
       S.projectId = p.id;
-      S.view = "overview";
+      S.view = "floor";
     });
   }
   function editStages() {
@@ -1084,7 +1399,7 @@
       URL.revokeObjectURL(url);
     }
   }
-  async function uploadFile(file, kind, label, notes) {
+  async function uploadFile(file, kind, label, notes, taskId) {
     const maxMB = kind === "model" ? 24 : 8;
     if (file.size > maxMB * 1024 * 1024)
       throw Error("El archivo " + file.name + " supera " + maxMB + " MB.");
@@ -1103,6 +1418,7 @@
         label,
         notes,
         base64,
+        taskId,
       },
     });
   }
@@ -1365,6 +1681,10 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a.startsWith("floor-")) {
+        await floorAction(a, b);
+        return;
+      }
       if (a === "stage-remove") {
         b.closest("[data-stage-row]").remove();
         $("#editForm").dataset.dirty = "true";
@@ -1383,7 +1703,7 @@
         localStorage.removeItem("carlabToken");
         location.replace("/?access=account");
       } else if (a === "select-project") {
-        S.view = "overview";
+        S.view = "floor";
         S.modelId = "";
         await load(b.dataset.id);
       } else if (a === "project-new") editProject("new");
@@ -1437,6 +1757,11 @@
   });
   document.addEventListener("change", async (e) => {
     try {
+      if (e.target.id === "weekPicker" && e.target.value) {
+        S.weekDate = e.target.value;
+        S.floorFilter = "week";
+        render();
+      }
       if (e.target.id === "projectSelect") {
         S.modelId = "";
         await load(e.target.value);
@@ -1454,6 +1779,11 @@
         render();
       }
     } catch (error) {
+      if (e.target.id === "weekPicker" && e.target.value) {
+        S.weekDate = e.target.value;
+        S.floorFilter = "week";
+        render();
+      }
       if (e.target.id === "projectSelect") e.target.value = S.projectId;
       notify(error.message, true);
     }

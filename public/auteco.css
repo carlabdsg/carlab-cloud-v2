@@ -1219,3 +1219,157 @@ body.modal-open {
     scroll-behavior: auto !important;
   }
 }
+.shift-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  background: #202633;
+  color: white;
+  border-radius: 14px;
+  padding: 22px 25px;
+  margin-bottom: 20px;
+}
+.shift-summary > div {
+  flex: 1;
+  max-width: 580px;
+}
+.shift-summary small {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: #f6a5c8;
+}
+.shift-summary h2 {
+  margin: 8px 0 14px;
+}
+.shift-summary label {
+  display: grid;
+  gap: 6px;
+  font-size: 11px;
+}
+.shift-summary input {
+  color: var(--ink);
+}
+.shift-meter {
+  height: 5px;
+  background: #414758;
+  overflow: hidden;
+  border-radius: 5px;
+}
+.shift-meter i {
+  display: block;
+  background: #f37da9;
+  height: 100%;
+}
+.filter-strip {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+}
+.filter-strip button {
+  font-size: 12px;
+}
+.filter-strip button.selected {
+  border-color: var(--accent);
+  background: var(--soft);
+  color: #852549;
+}
+.filter-strip b {
+  background: #0001;
+  border-radius: 6px;
+  padding: 2px 5px;
+}
+.ticket-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+  gap: 14px;
+}
+.work-ticket {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.work-ticket header,
+.ticket-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.work-ticket header small,
+.ticket-meta,
+.ticket-material {
+  font-size: 11px;
+  color: #616a7c;
+}
+.work-ticket h3,
+.work-ticket p {
+  margin: 0;
+}
+.work-ticket h3 {
+  font-size: 16px;
+}
+.ticket-track {
+  display: flex;
+  gap: 3px;
+}
+.ticket-track i {
+  height: 4px;
+  flex: 1;
+  background: #e9ebf0;
+  border-radius: 3px;
+}
+.ticket-track .done {
+  background: #6186c8;
+}
+.bloqueado .ticket-track .done {
+  background: #bd4150;
+}
+.liberado .ticket-track .done {
+  background: #24815f;
+}
+.work-ticket footer {
+  margin-top: auto;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.work-ticket .ticket-alert {
+  font-size: 12px;
+  color: #8c2936;
+  background: #fff0f1;
+  padding: 8px;
+  border-radius: 6px;
+}
+.preserve {
+  white-space: pre-wrap;
+}
+@media (max-width: 600px) {
+  .shift-summary {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .shift-summary label {
+    display: flex;
+    align-items: center;
+  }
+  .filter-strip {
+    flex-wrap: nowrap;
+    overflow: auto;
+  }
+  .filter-strip button {
+    white-space: nowrap;
+  }
+  .work-ticket footer button {
+    min-height: 40px;
+  }
+}

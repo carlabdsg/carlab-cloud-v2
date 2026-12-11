@@ -60,6 +60,9 @@ const FIELDS = {
     "equipment",
     "qualityRequired",
     "blockReason",
+    "technicianId",
+    "blockOwner",
+    "weekCommitments",
   ],
   material: [
     "title",
@@ -110,20 +113,21 @@ function company(s) {
     .toLowerCase();
 }
 function engineeringBoundary(user, route) {
-  if (user.role !== "ingenieria") return null;
+  if (!["ingenieria", "produccion", "tecnico"].includes(user.role)) return null;
   if (company(user.empresa) !== "auteco")
-    return "El rol ingeniería requiere la empresa auteco.";
+    return "La cuenta requiere la empresa auteco.";
   if (
     route.replace(/\/$/, "") !== "/api/auth/me" &&
     !route.startsWith("/api/auteco/")
   )
-    return "Ingeniería tiene acceso exclusivamente a AUTECO.";
+    return "Esta cuenta tiene acceso exclusivamente a AUTECO.";
   return null;
 }
 function canAccess(user) {
   return (
     user.role === "admin" ||
-    (user.role === "ingenieria" && company(user.empresa) === "auteco")
+    (["ingenieria", "produccion", "tecnico"].includes(user.role) &&
+      company(user.empresa) === "auteco")
   );
 }
 function text(v, max = 4000) {
@@ -482,6 +486,16 @@ function register(app, { pool, authRequired }) {
     if (d.taskId)
       assert(task(d.taskId), "La actividad no pertenece a este proyecto.");
     if (kind === "task") {
+      if (d.technicianId && d.technicianId !== old?.technicianId) {
+        const assigned = await db.query(
+          "SELECT id FROM users WHERE id=$1 AND role='tecnico' AND lower(trim(empresa))='auteco' AND activo=true AND deleted_at IS NULL",
+          [d.technicianId],
+        );
+        assert(
+          assigned.rows.length,
+          "Selecciona una cuenta técnica activa de AUTECO.",
+        );
+      }
       assert(
         project.data.stages.some((s) => s.id === d.stage),
         "Selecciona una etapa del proyecto.",
@@ -664,9 +678,68 @@ function register(app, { pool, authRequired }) {
       );
     }
   }
+  const restricted = (req) => req.user.role === "tecnico";
+  const mine = (row, req) =>
+    row?.kind === "task" && row.data.technicianId === req.user.id;
+  // Only the work actually assigned to this account can be read or changed.
+  router.use((req, res, next) => {
+    if (!restricted(req)) return next();
+    const safe =
+      (req.method === "GET" &&
+        /^\/(bootstrap|projects\/[^/]+|files\/[^/]+)\/?$/.test(req.path)) ||
+      (req.method === "PATCH" && /^\/records\/[^/]+\/?$/.test(req.path)) ||
+      (req.method === "POST" && /^\/projects\/[^/]+\/files\/?$/.test(req.path));
+    return safe
+      ? next()
+      : res
+          .status(403)
+          .json({ error: "Acción reservada a Producción o Admin." });
+  });
+  function technicalTransition(old, data) {
+    assert(
+      Object.keys(data).every((k) => ["status", "blockReason"].includes(k)),
+      "Solo puedes actualizar la ejecución de tu tarea.",
+      403,
+    );
+    const transitions = {
+      pendiente: ["en_proceso", "bloqueado"],
+      programado: ["en_proceso", "bloqueado"],
+      en_proceso: ["bloqueado", "inspeccion"],
+      bloqueado: ["en_proceso"],
+    };
+    assert(
+      transitions[old.status]?.includes(data.status),
+      "El estado actual no permite esta acción.",
+      409,
+    );
+  }
   router.get(
     "/bootstrap",
     wrap(async (req, res) => {
+      if (restricted(req)) {
+        const projects = (
+          await pool.query(
+            `SELECT DISTINCT p.id,p.data->>'unit' AS unit,p.data->>'title' AS title,p.data->>'status' AS status FROM auteco_projects p JOIN auteco_records r ON p.id=r.project_id WHERE r.kind='task' AND r.data->>'technicianId'=$1 AND p.company='auteco' AND p.data->>'status'<>'archivado' ORDER BY unit`,
+            [req.user.id],
+          )
+        ).rows;
+        return res.json({
+          user: { id: req.user.id, nombre: req.user.nombre, role: "tecnico" },
+          canPublish: false,
+          canValidate: false,
+          projects: projects.map((p) => ({
+            id: p.id,
+            data: { unit: p.unit, title: p.title, status: p.status },
+          })),
+          states: STATES,
+          stages: STAGES,
+        });
+      }
+      const technicians = (
+        await pool.query(
+          "SELECT id,nombre FROM users WHERE role='tecnico' AND lower(trim(empresa))='auteco' AND activo=true AND deleted_at IS NULL ORDER BY nombre,id",
+        )
+      ).rows;
       const projects = (
         await pool.query(
           "SELECT * FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC",
@@ -684,6 +757,7 @@ function register(app, { pool, authRequired }) {
           role: req.user.role,
           empresa: req.user.empresa,
         },
+        technicians,
         canValidate: req.user.role === "admin",
         canPublish: req.user.role === "admin",
         stages: STAGES,
@@ -750,6 +824,9 @@ function register(app, { pool, authRequired }) {
               end: "",
               owner: "",
               personId: "",
+              technicianId: "",
+              blockOwner: "",
+              weekCommitments: "",
               evidence: [],
               blockReason: "",
               parentId: mapping.get(r.data.parentId) || "",
@@ -782,6 +859,39 @@ function register(app, { pool, authRequired }) {
     wrap(async (req, res) => {
       const project = await getProject(pool, req.params.id);
       const records = await getRecords(pool, project.id);
+      if (restricted(req)) {
+        const own = records.filter((r) => mine(r, req));
+        assert(
+          own.length && project.data.status !== "archivado",
+          "Unidad no asignada.",
+          403,
+        );
+        const ids = own.map((r) => r.id);
+        const evidence = own.flatMap((r) => r.data.evidence || []);
+        if (project.data.activeModelId)
+          evidence.push(project.data.activeModelId);
+        const files = (
+          await pool.query(
+            "SELECT id,name,mime,kind,label,notes,size,created_at FROM auteco_files WHERE project_id=$1 AND id=ANY($2::text[])",
+            [project.id, evidence],
+          )
+        ).rows;
+        const { unit, title, stages, status, activeModelId } = project.data;
+        return res.json({
+          project: {
+            id: project.id,
+            data: { unit, title, stages, status, activeModelId },
+          },
+          records: [
+            ...own,
+            ...records.filter(
+              (r) => r.kind === "material" && ids.includes(r.data.taskId),
+            ),
+          ],
+          files,
+          history: [],
+        });
+      }
       const files = (
         await pool.query(
           "SELECT id,project_id,name,mime,kind,label,notes,size,created_by,created_at FROM auteco_files WHERE project_id=$1 ORDER BY created_at DESC",
@@ -912,6 +1022,7 @@ function register(app, { pool, authRequired }) {
             ])
           ).rows[0];
       if (!isNew) assert(current, "Registro no encontrado.", 404);
+      if (restricted(req)) assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
       const p = await getProject(
         db,
         isNew ? req.params.id : current.project_id,
@@ -932,8 +1043,54 @@ function register(app, { pool, authRequired }) {
         );
       const kind = old?.kind || req.body.kind,
         id = old?.id || randomUUID();
+      if (restricted(req)) {
+        assert(mine(old, req), "Actividad no asignada a tu cuenta.", 403);
+        technicalTransition(old.data, req.body.data || {});
+        if (req.body.data.status !== "bloqueado")
+          req.body.data.blockReason = "";
+      }
+      if (
+        kind === "task" &&
+        Object.hasOwn(req.body.data || {}, "weekCommitments")
+      ) {
+        const key = date(req.body.data.weekCommitments);
+        assert(
+          key && new Date(key + "T12:00:00Z").getUTCDay() === 1,
+          "Selecciona una semana válida.",
+        );
+        req.body.data.weekCommitments = [
+          ...new Set([
+            ...(old?.data.weekCommitments || "").split(",").filter(Boolean),
+            key,
+          ]),
+        ].join(",");
+      }
       const d = clean(kind, req.body.data, old?.data);
+      if (kind === "task" && d.status === "bloqueado" && !d.blockOwner)
+        d.blockOwner = "Producción";
       await validateRecord(db, p, records, kind, d, id, req.user, old?.data);
+      if (req.body.supply) {
+        assert(
+          kind === "task" && old && d.status === "bloqueado",
+          "La solicitud rápida requiere una tarea bloqueada.",
+        );
+        const supply = clean("material", {
+          title: req.body.supply.title,
+          quantity: req.body.supply.quantity,
+          unit: req.body.supply.unit,
+          category: "material",
+          taskId: id,
+          critical: true,
+        });
+        assert(supply.unit, "Indica la unidad de medida.");
+        const mid = randomUUID();
+        await db.query(
+          "INSERT INTO auteco_records(id,project_id,kind,data,created_by) VALUES($1,$2,'material',$3,$4)",
+          [mid, p.id, JSON.stringify(supply), req.user.id],
+        );
+        await audit(db, req, p.id, mid, "solicitud_por_bloqueo", null, supply);
+      }
+
       const saved = (
         await db.query(
           isNew
@@ -985,6 +1142,12 @@ function register(app, { pool, authRequired }) {
     "/projects/:id/files",
     wrap(async (req, res) => {
       const kind = choice(req.body.kind, ["evidence", "document", "model"]);
+      if (restricted(req))
+        assert(
+          kind === "evidence",
+          "Solo puedes adjuntar fotos a tus tareas.",
+          403,
+        );
       if (kind === "model")
         assert(
           req.user.role === "admin",
@@ -1046,6 +1209,27 @@ function register(app, { pool, authRequired }) {
           "Reabre el proyecto para agregar archivos.",
           409,
         );
+        let photoTask;
+        if (restricted(req)) {
+          photoTask = (
+            await db.query(
+              "SELECT * FROM auteco_records WHERE project_id=$1 AND id=$2",
+              [p.id, req.body.taskId || ""],
+            )
+          ).rows[0];
+          assert(mine(photoTask, req), "Actividad no asignada.", 403);
+          assert(
+            !["cancelado", "liberado", "inspeccion"].includes(
+              photoTask.data.status,
+            ),
+            "Esta tarea ya está cerrada o en revisión.",
+            409,
+          );
+          assert(
+            (photoTask.data.evidence || []).length < 100,
+            "Máximo 100 fotos por tarea.",
+          );
+        }
         const quota = await db.query(
           "SELECT COALESCE(SUM(size),0) AS size FROM auteco_files WHERE project_id=$1",
           [p.id],
@@ -1072,6 +1256,25 @@ function register(app, { pool, authRequired }) {
             ],
           )
         ).rows[0];
+        if (photoTask) {
+          const d = {
+            ...photoTask.data,
+            evidence: [...(photoTask.data.evidence || []), f.id],
+          };
+          await db.query(
+            "UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1",
+            [photoTask.id, JSON.stringify(d)],
+          );
+          await audit(
+            db,
+            req,
+            p.id,
+            photoTask.id,
+            "foto_de_ejecucion",
+            photoTask.data,
+            d,
+          );
+        }
         await audit(db, req, p.id, f.id, "archivo_cargado", null, {
           name,
           kind,
@@ -1093,6 +1296,13 @@ function register(app, { pool, authRequired }) {
         )
       ).rows[0];
       assert(f, "Archivo no encontrado.", 404);
+      if (restricted(req)) {
+        const authorized = await pool.query(
+          `SELECT 1 FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE p.id=$1 AND p.data->>'status'<>'archivado' AND r.kind='task' AND r.data->>'technicianId'=$2 AND ((r.data->'evidence') ? $3 OR p.data->>'activeModelId'=$3) LIMIT 1`,
+          [f.project_id, req.user.id, f.id],
+        );
+        assert(authorized.rows.length, "Archivo no asignado.", 403);
+      }
       res.set({
         "Content-Type": f.mime,
         "X-Content-Type-Options": "nosniff",
