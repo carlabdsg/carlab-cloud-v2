@@ -106,7 +106,7 @@
           <nav class="nav-stack">
             <div class="nav-group">
               <div class="nav-group-label">Operación</div>
-              <button id="navBoardBtn" class="nav-btn active" type="button">Reportes</button>
+              <button id="navBoardBtn" class="nav-btn active" type="button">Reportes</button><button id="navAutecoBtn" class="nav-btn hidden" type="button" onclick="location.href='/auteco.html'">AUTECO · Producción</button>
               <button id="navNewReportBtn" class="nav-btn hidden" type="button">Nuevo reporte</button>
               <button id="navAnalyticsBtn" class="nav-btn hidden" type="button">Analítica</button>
               <button id="navHistoryBtn" class="nav-btn hidden" type="button">Historial por unidad</button>
@@ -352,7 +352,7 @@
             <input id="userId" type="hidden" />
             <div><label>Nombre</label><input id="userNombre" required /></div>
             <div><label>Correo</label><input id="userEmail" type="email" required /></div>
-            <div><label>Rol</label><select id="userRole"><option value="operador">Operador</option><option value="operativo">Operativo</option><option value="supervisor">Supervisor</option><option value="supervisor_flotas">Supervisor flotas</option><option value="admin">Admin</option></select></div>
+            <div><label>Rol</label><select id="userRole"><option value="operador">Operador</option><option value="operativo">Operativo</option><option value="supervisor">Supervisor</option><option value="supervisor_flotas">Supervisor flotas</option><option value="admin">Admin</option><option value="ingenieria">Ingeniería · AUTECO</option></select></div>
             <div><label>Empresa</label><select id="userEmpresa"></select></div>
             <div><label>Teléfono</label><input id="userTelefono" /></div>
             <div><label>Contraseña</label><input id="userPassword" type="text" required /></div>
@@ -876,7 +876,7 @@
   </div>
 
   <script src="/carlab-assets.js?v=7.9"></script>
-  <script src="/app.min.js?v=20261030-v710"></script>
+  <script src="/app.min.js?v=20261211-auteco"></script>
   <script src="/agenda-pro.js?v=1"></script>
   <script src="/reports-qr.js?v=20261029-v79"></script>
   <script src="/reports-workspace.js?v=20261030-v710"></script>

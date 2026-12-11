@@ -29,7 +29,7 @@ const TWILIO_TEMPLATE_SUPERVISOR_REPORTE = process.env.TWILIO_TEMPLATE_SUPERVISO
 const ROLE_SUPERVISOR_FLOTAS = 'supervisor_flotas';
 const SUPERVISOR_ROLES = ['supervisor', ROLE_SUPERVISOR_FLOTAS];
 const BOARD_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
-const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
+const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS, 'ingenieria'];
 const FLEET_ALLOWED_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
 
 if (!DATABASE_URL) {
@@ -831,6 +831,7 @@ async function authRequired(req, res, next) {
     return respondDbError(res, error, 'No se pudo verificar el acceso. Intenta nuevamente.');
   }
   const accessPath = req.originalUrl.split('?')[0];
+  if (req.user.role === 'ingenieria' && (String(req.user.empresa || '').trim().toLowerCase() !== 'auteco' || (!accessPath.startsWith('/api/auteco/') && accessPath !== '/api/auth/me'))) return res.status(403).json({error:'Acceso exclusivo AUTECO.'});
   if (req.user.role === 'supervisor_ac' && !accessPath.startsWith('/api/ac/') && accessPath !== '/api/auth/me') {
     return res.status(403).json({ error: 'Este usuario tiene acceso únicamente al portal de aire acondicionado.' });
   }
@@ -981,7 +982,7 @@ async function ensureUsersRoleConstraint() {
   await pool.query(`
     ALTER TABLE users
     ADD CONSTRAINT users_role_check
-    CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac'))
+    CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria'))
   `).catch(() => {});
 }
 
@@ -1004,7 +1005,7 @@ async function initDb() {
       nombre TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac')),
+      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria')),
       empresa TEXT,
       telefono TEXT,
       activo BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1376,6 +1377,7 @@ async function initDb() {
 
   await ensureUsersRoleConstraint();
 
+  await pool.query("INSERT INTO companies(id,nombre,activo) SELECT $1,'AUTECO',TRUE WHERE NOT EXISTS (SELECT 1 FROM companies WHERE lower(trim(nombre))='auteco') ON CONFLICT (nombre) DO NOTHING", [cryptoRandomId()]);
   for (const name of DEFAULT_COMPANIES) {
     await pool.query(
       `INSERT INTO companies (id, nombre, activo)
@@ -1602,7 +1604,7 @@ app.post('/api/users', authRequired, requireRoles('admin'), async (req, res) => 
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const role = String(req.body.role || '').trim();
-  const empresa = String(req.body.empresa || '').trim();
+  const empresa = role === 'ingenieria' ? 'AUTECO' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !password || !ALL_MANAGED_ROLES.includes(role)) {
@@ -1637,7 +1639,7 @@ app.patch('/api/users/:id', authRequired, requireRoles('admin'), async (req, res
   const email = String(req.body.email || '').trim().toLowerCase();
   const role = String(req.body.role || '').trim();
   const password = String(req.body.password || '');
-  const empresa = String(req.body.empresa || '').trim();
+  const empresa = role === 'ingenieria' ? 'AUTECO' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !ALL_MANAGED_ROLES.includes(role)) {
@@ -4201,6 +4203,8 @@ const reportQrRegistry = require('./modules/reports/qr').register(app, { pool, a
 require('./modules/reports/guest').register(app, { pool, ensureQrRegistry: reportQrRegistry.ready, ensureOperations: acRegistry.ensureOperations, secret: JWT_SECRET, nextGarantiaFolio, normalizeMxPhone });
 require('./modules/hispacold/qr-intakes').registerPublic(app, { pool, ensureOperations: acRegistry.ensureOperations, ensureQrRegistry: reportQrRegistry.ready, secret: JWT_SECRET, normalizeMxPhone, notice: require('./modules/hispacold/operations').notice });
 require('./modules/reports/quotations').register(app, { pool, authRequired, normalizedIdentitySql, normalizeIdentityValue });
+
+require('./modules/auteco').register(app, { pool, authRequired });
 
 app.get('*', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
