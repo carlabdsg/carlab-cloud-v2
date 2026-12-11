@@ -278,12 +278,14 @@
   }
   function shell() {
     const u = S.boot.user;
-    return `<div class="layout"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">OPERACIÓN</div>${NAV.filter(
-      ([v]) => allowedView(v),
-    )
+    const nav = NAV.filter(([v]) => allowedView(v));
+    const director = u.role === "directivo";
+    const executive = ([v]) => ["portfolio","attention"].includes(v);
+    const ordered = director ? [...nav.filter(executive), ...nav.filter(item => !executive(item))] : nav;
+    return `<div class="layout${director || ["portfolio","attention"].includes(S.view) ? " direction-layout" : ""}"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">${director ? "DIRECCIÓN" : "OPERACIÓN"}</div>${ordered
       .map(
         ([v, i, n], idx) =>
-          `${idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${v === "floor" && isTechnician() ? "Mi jornada" : n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`,
+          `${director && v === 'floor' ? '<div class="nav-label">OPERACIÓN</div>' : director && v === 'inspection' || !director && idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : !director && v === 'portfolio' ? '<div class="nav-label">DIRECCIÓN</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${v === "floor" && isTechnician() ? "Mi jornada" : n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`,
       )
       .join(
         "",
@@ -2575,6 +2577,75 @@
     doc.save("AUTECO_Pasaporte_" + unitLabel + ".pdf");
   }
 
+  function directionPortfolio() {
+    const units = S.boot.projects;
+    const portfolio = S.view === "portfolio";
+    const filter = S.directionFilter || "all";
+    const match = (unit, key) => key === "all" || Number(unit.metrics?.[key]) > 0;
+    const filtered = units.filter(unit => match(unit, filter));
+    const total = key => units.reduce((sum, unit) => sum + Number(unit.metrics?.[key] || 0), 0);
+    const filters = [["all","Todas"], ["blocked","Con bloqueos"], ["overdue","Con vencimientos"]];
+    const meter = (label, value, type) => {
+      const percent = Math.max(0, Math.min(100, Number(value) || 0));
+      return '<label class="dir-meter ' + type + '"><span>' + label + '</span><b>' +
+        percent.toLocaleString("es-MX") + '%</b><progress max="100" value="' + percent +
+        '">' + percent + '%</progress></label>';
+    };
+    const card = unit => {
+      const m = unit.metrics || {}, attr = 'data-id="' + esc(unit.id) + '"';
+      const blocked = Number(m.blocked || 0), overdue = Number(m.overdue || 0);
+      return '<article class="dir-unit"><header><strong>' + esc(unit.data.unit) + '</strong>' +
+        status(unit.data.status) + '</header><h2>' + esc(unit.data.title) + '</h2>' +
+        meter("Avance ejecutado",m.executed,"executed") + meter("Avance liberado",m.validated,"released") +
+        '<div class="dir-signals"><span class="' + (blocked ? 'has-risk' : '') + '">' + blocked +
+        (blocked === 1 ? ' bloqueo' : ' bloqueos') + '</span><span>' + overdue +
+        (overdue === 1 ? ' actividad vencida' : ' actividades vencidas') + '</span></div>' +
+        '<footer>' + btn("Ver unidad","select-project",attr,"dir-open") +
+        btn("Prioridades","direction-attention",attr,"dir-secondary") +
+        (unit.data.activeModelId || (unit.id === S.projectId && data().activeModelId)
+          ? btn("Simulador 3D","direction-model",attr,"dir-secondary") : '') + '</footer></article>';
+    };
+    const stat = (value,label) => '<div><strong>' + value + '</strong><span>' + label + '</span></div>';
+    const hero = '<header class="dir-hero"><div class="dir-hero-copy"><small>AUTECO / DIRECCIÓN</small><h1>' +
+      (portfolio ? 'Panorama de fabricación' : 'Autobuses') + '</h1><div class="dir-stats">' +
+      stat(units.length,"Unidades") + stat(total("blocked"),"Actividades bloqueadas") +
+      stat(total("overdue"),"Actividades vencidas") + '</div></div></header>';
+    if (!portfolio) return hero + '<div class="fleet-directory">' + units.map(unit =>
+      '<article><div><small>' + esc(unit.data.unit) + '</small><h2>' + esc(unit.data.title) + '</h2></div>' +
+      status(unit.data.status) + btn("Abrir unidad","select-project",'data-id="' + esc(unit.id) + '"',"dir-open") +
+      '</article>').join("") + (!units.length ? line("Sin unidades registradas.") : "") + '</div>';
+    return hero + '<section aria-label="Unidades de fabricación"><div class="dir-tools"><h2>Avance por unidad</h2>' +
+      '<div class="dir-filters" role="group" aria-label="Filtrar unidades">' + filters.map(([key,label]) =>
+        btn(label + ' <span>' + units.filter(unit=>match(unit,key)).length + '</span>',"direction-filter",
+          'data-filter="' + key + '" aria-pressed="' + (filter === key) + '"')).join('') +
+      '</div></div><div class="dir-units">' + filtered.map(card).join('') + '</div>' +
+      (filtered.length ? '' : '<p class="dir-clear" role="status">' + (!units.length ? 'Sin unidades registradas.' :
+        filter === 'blocked' ? 'Ninguna unidad tiene actividades bloqueadas.' : 'Ninguna unidad tiene actividades vencidas.') + '</p>') + '</section>';
+  }
+
+  function directionDaily(tasks, blocked, metric, day) {
+    const scheduled = tasks.filter(({data:d}) => !["liberado","cancelado"].includes(d.status) &&
+      (d.status === "en_proceso" || (d.start && d.start <= day && (d.end || d.start) >= day)));
+    const date = new Intl.DateTimeFormat("es-MX",{weekday:"long",day:"numeric",month:"long",timeZone:"UTC"})
+      .format(new Date(day+"T12:00:00Z"));
+    const row = ({folio,data:d}) => '<details class="shift-row"><summary><span class="shift-dot"></span><span>' +
+      '<small>HR-' + esc(folio) + ' · ' + esc(d.station || stageName(d.stage)) + '</small><strong>' + esc(d.title) +
+      '</strong></span>' + status(d.status) + '<span class="shift-plus" aria-hidden="true"></span></summary>' +
+      '<div class="shift-detail">' + line(d.instructions || "Sin instrucción registrada.") +
+      (d.end ? line("Fecha objetivo · " + fmt(d.end)) : "") + '</div></details>';
+    return '<header class="brief-title"><div><small>' + esc(data().unit) + ' / ' + esc(data().title) +
+      '</small><h1>Hoy en planta</h1></div><time datetime="' + esc(day) + '">' + esc(date) + '</time></header>' +
+      '<div class="shift-strip">' + [[scheduled.length,"Actividades de la jornada"],[blocked.length,"Bloqueos activos"],
+      [(metric.validated || 0)+"%","Avance liberado"]].map(([n,label])=>'<div><strong>'+esc(n)+'</strong><span>'+label+'</span></div>').join("") +
+      '</div><div class="shift-columns"><section class="shift-agenda"><h2>Agenda de producción</h2>' +
+      (scheduled.map(row).join("") || line("Sin actividades programadas o en proceso.")) +
+      '</section><aside class="shift-watch"><h2>Atención de planta</h2>' +
+      (blocked.map(({data:d,folio})=>'<article><small>HR-' + esc(folio) + ' · ' + esc(d.station || stageName(d.stage)) +
+      '</small><h3>' + esc(d.title) + '</h3>' + line(d.blockReason || "Motivo pendiente de registro.") + '</article>').join("") ||
+      line("La unidad está libre de bloqueos registrados.")) + btn("Revisar prioridades","direction-attention",
+      'data-id="'+esc(S.projectId)+'"',"dir-secondary") + '</aside></div>';
+  }
+
   function directionView() {
     const project = S.boot.projects.find(p => p.id === S.projectId);
     const metric = project?.metrics || {};
@@ -2583,20 +2654,9 @@
     const grid = cards => '<div class="grid3">' + cards.join("") + '</div>';
     const progress = value => '<progress max="100" value="' + esc(value || 0) +
       '" aria-label="Avance liberado"></progress> <strong>' + esc(value || 0) + '%</strong>';
-    if (["portfolio","projects"].includes(S.view)) {
-      const portfolio = S.view === "portfolio";
-      return heading(portfolio ? "Panorama de fabricación" : "Autobuses",
-        portfolio ? "Avance liberado y obstáculos por unidad." : "Selecciona una unidad para consultar su jornada.") +
-        grid(S.boot.projects.map(p => '<article class="card"><small>' + esc(p.data.unit) +
-          '</small><h2>' + esc(p.data.title) + '</h2>' + status(p.data.status) +
-          (portfolio ? '<p>' + progress(p.metrics?.validated) + '</p><p>' +
-          esc(p.metrics?.blocked || 0) + ' bloqueos · ' + esc(p.metrics?.overdue || 0) + ' actividades vencidas</p>' : '') +
-          btn("Ver unidad","select-project",'data-id="' + esc(p.id) + '"',"small") +
-          (portfolio ? btn("Ver prioridades","direction-attention",'data-id="' + esc(p.id) + '"',"small") : "") + '</article>' )) +
-        (S.boot.projects.length ? '' : line("Sin unidades registradas."));
-    }
+    if (["portfolio","projects"].includes(S.view)) return directionPortfolio();
     if (!project) return heading("Estado de planta","Sin unidades registradas.");
-    if (S.view === "model") return model();
+    if (S.view === "model") return '<section class="direction-studio">' + model() + '</section>';
     const tasks = records("task").filter(r => r.data.status !== "cancelado");
     const materials = records("material");
     const inspections = records("inspection");
@@ -2608,23 +2668,46 @@
     const late = tasks.filter(r => unfinished(r) && r.data.end && r.data.end < day);
     const critical = materials.filter(r => r.data.critical && !["cancelado","entregado"].includes(r.data.status));
     const group = (title, rows) => '<details class="panel" ' + (rows.length ? 'open' : '') + '><summary>' +
-      esc(title) + ' · ' + rows.length + '</summary>' + grid(rows.map(r => {
+      '<span>' + esc(title) + '</span><b class="dir-count">' + rows.length + '</b></summary>' + grid(rows.map(r => {
         const d = r.data;
-        const details = r.kind === "change" ? [d.system,d.problem,d.solution,d.notes] :
-          r.kind === "material" ? [[d.quantity,d.unit].filter(Boolean).join(" "),d.needed && "Se requiere " + fmt(d.needed),d.notes] :
-          r.kind === "inspection" ? [find(d.taskId)?.data.title,d.notes] :
-          [d.station || stageName(d.stage),d.end && "Objetivo " + fmt(d.end),d.blockReason,d.instructions];
-        return '<article class="card"><small>' + esc(data().unit) + ' · #' + esc(r.folio) +
-          '</small><h3>' + esc(d.title) + '</h3>' + status(d.result || d.status) +
-          details.filter(Boolean).map(line).join("") + '</article>';
+        const fact = (label,value) => value ? '<div class="brief-fact"><small>' + esc(label) + '</small>' +
+          line(value) + '</div>' : '';
+        let body;
+        if (r.kind === "material") {
+          const quantity = Number(d.quantity || 0), received = Number(d.received || 0);
+          body = fact("Recepción", received + " de " + quantity + " " + (d.unit || "")) +
+            (quantity > 0 ? '<progress class="supply-meter" aria-label="Cantidad recibida" max="' + quantity +
+              '" value="' + Math.min(quantity,received) + '"></progress>' : "") +
+            fact("Entregado a planta",(d.delivered || 0) + " " + (d.unit || "")) +
+            fact("Fecha requerida",d.needed && fmt(d.needed)) + fact("Observaciones",d.notes);
+        } else if (r.kind === "change") {
+          body = fact("Sistema",d.system) + fact("Problema detectado",d.problem) +
+            fact("Solución propuesta",d.solution) + fact("Observaciones",d.notes);
+        } else if (r.kind === "inspection") {
+          body = fact("Actividad vinculada",find(d.taskId)?.data.title) + fact("Resultado de la revisión",d.notes);
+        } else {
+          body = fact("Estación",d.station || stageName(d.stage)) + fact("Objetivo",d.end && fmt(d.end)) +
+            fact("Motivo del bloqueo",d.blockReason) + fact("Instrucción",d.instructions);
+        }
+        return '<article class="card director-record"><header><small>' + esc(data().unit) + ' · #' + esc(r.folio) +
+          '</small>' + status(d.result || d.status) + '</header><h3>' + esc(d.title) + '</h3>' + body + '</article>';
       })) + '</details>';
     const detailCards = (label, cards) => cards.length
       ? '<details class="panel"><summary>' + esc(label) + ' · ' + cards.length + '</summary>' + grid(cards) + '</details>' : "";
     const title = NAV.find(([key]) => key === S.view)?.[2];
-    const head = heading(title, esc([data().unit,data().title].filter(Boolean).join(" · ")));
+    const head = '<header class="brief-title"><div><small>' + esc(data().unit) + ' / ' + esc(data().title) +
+      '</small><h1>' + esc(title) + '</h1></div></header>';
+    function attentionGroups(groups) {
+      const selected = groups.some(([key]) => key === S.directionPriority)
+        ? S.directionPriority : (groups.find(([,rows]) => rows.length) || groups[0])[0];
+      const controls = groups.map(([key,rows]) => btn('<b>' + rows.length + '</b><span>' + esc(key) + '</span>',
+        "direction-priority",'data-priority="' + esc(key) + '" aria-pressed="' + (key === selected) + '"')).join("");
+      const rows = groups.find(([key]) => key === selected)[1];
+      return '<div class="dir-priorities" role="group" aria-label="Seleccionar prioridad">' + controls + '</div>' +
+        (rows.length ? group(selected,rows) : '<p class="dir-clear" role="status">Sin pendientes en esta categoría.</p>');
+    }
     switch (S.view) {
-      case "attention": return head + group("Actividades bloqueadas",blocked) + group("Fechas objetivo vencidas",late) +
-        group("Material crítico pendiente",critical) + group("En espera de calidad",pending);
+      case "attention": return head + attentionGroups([["Bloqueos activos",blocked],["Fechas objetivo vencidas",late],["Material crítico pendiente",critical],["En espera de calidad",pending]]);
       case "inspection": return head + group("En espera de liberación",pending) + group("Inspecciones registradas",inspections) +
         group("Actividades liberadas",tasks.filter(r => r.data.status === "liberado")) +
         detailCards("Dictámenes recientes",(S.bundle.decisions || []).map(d => '<article class="card"><small>' +
@@ -2636,21 +2719,22 @@
           line(r.instruction) + line(r.approved_at ? "Aprobada · " + stamp(r.approved_at) : "Pendiente de aprobación") + '</article>'));
       case "material": return head + group("Por surtir",materials.filter(r=>!["entregado","cancelado"].includes(r.data.status))) +
         group("Entregados",materials.filter(r=>r.data.status==="entregado"));
-      case "floor": return head + group("En proceso o programado para hoy",tasks.filter(r => unfinished(r) &&
-        (r.data.status === "en_proceso" || (r.data.start && r.data.start <= day && (r.data.end || r.data.start) >= day)))) +
-        group("Bloqueos activos",blocked);
-      case "board": return head + ["pendiente","programado","en_proceso","bloqueado","inspeccion","liberado"].map(
-        state=>group(labels[state] || state,tasks.filter(r=>r.data.status===state))).join("");
-      case "plant": return head + grid((metric.stages || []).map(s => '<article class="card"><h3>' + esc(s.name) +
-        '</h3><p>' + esc(s.tasks) + ' actividades</p>' + progress(Math.round(s.validated)) + '</article>'));
-      default: return head + grid([tile("Avance ejecutado",(metric.executed || 0)+"%"),tile("Avance liberado",(metric.validated || 0)+"%"),
-        tile("Actividades",tasks.length),tile("Bloqueos",blocked.length),tile("En calidad",pending.length),tile("Materiales pendientes",metric.pendingMaterials)]);
+      case "floor": return directionDaily(tasks,blocked,metric,day);
+      case "board": return head + '<div class="production-lanes">' +
+        ["pendiente","programado","en_proceso","bloqueado","inspeccion","liberado"].map(state =>
+          group(labels[state] || state,tasks.filter(r=>r.data.status===state))).join("") + '</div>';
+      case "plant": return head + '<section class="phase-list">' + (metric.stages || []).map(s =>
+        '<article><div><h3>' + esc(s.name) + '</h3><small>' + esc(s.tasks) +
+        ' actividades</small></div><div>' + progress(Math.round(s.validated)) + '</div></article>').join("") + '</section>';
+      default: return head + '<section class="command-metrics">' + grid([tile("Avance ejecutado",(metric.executed || 0)+"%"),tile("Avance liberado",(metric.validated || 0)+"%"),
+        tile("Actividades",tasks.length),tile("Bloqueos",blocked.length),tile("En calidad",pending.length),tile("Materiales pendientes",metric.pendingMaterials)]) + '</section>' +
+        btn("Consultar prioridades","direction-attention",'data-id="'+esc(S.projectId)+'"',"dir-open");
     }
   }
 
   function view() {
     if (!allowedView(S.view)) S.view = "floor";
-    if (S.boot.user.role === "directivo" || ["portfolio","attention"].includes(S.view)) return directionView();
+    if (S.boot.user.role === "directivo" || ["portfolio","attention"].includes(S.view)) return '<section class="dir-workspace">' + directionView() + '</section>';
     if (isTechnician() && !S.bundle)
       return noData(
         "Aún no tienes asignaciones",
@@ -3621,7 +3705,20 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (["direction-filter","direction-priority","direction-model"].includes(a) && allowedView("portfolio")) {
+        if (a === "direction-model") {
+          S.view = "model";
+          await load(b.dataset.id);
+        } else {
+          if (a === "direction-filter") S.directionFilter = b.dataset.filter;
+          else S.directionPriority = b.dataset.priority;
+          render();
+          document.querySelector('.dir-workspace [data-action="' + a + '"][aria-pressed="true"]')?.focus();
+        }
+        return;
+      }
       if (a === "direction-attention" && allowedView("attention")) {
+        S.directionPriority = "";
         S.view = "attention";
         await load(b.dataset.id);
         return;
