@@ -119,7 +119,7 @@ function company(s) {
     .toLowerCase();
 }
 function engineeringBoundary(user, route) {
-  if (!["ingenieria", "produccion", "tecnico"].includes(user.role)) return null;
+  if (!["ingenieria", "produccion", "tecnico", "directivo"].includes(user.role)) return null;
   if (company(user.empresa) !== "auteco")
     return "La cuenta requiere la empresa auteco.";
   if (
@@ -132,7 +132,7 @@ function engineeringBoundary(user, route) {
 function canAccess(user) {
   return (
     user.role === "admin" ||
-    (["ingenieria", "produccion", "tecnico"].includes(user.role) &&
+    (["ingenieria", "produccion", "tecnico", "directivo"].includes(user.role) &&
       company(user.empresa) === "auteco")
   );
 }
@@ -443,6 +443,11 @@ function register(app, { pool, authRequired }) {
     ["produccion", "ingenieria"].includes(user.role) &&
     company(user.empresa) === "auteco";
   router.use(authRequired, (req, res, next) => {
+    if (req.user.role === "directivo") {
+      const permitted = /^\/(bootstrap|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
+      return canAccess(req.user) && req.method === "GET" && permitted
+        ? next() : res.status(403).json({error: "Directivo tiene acceso de consulta a planta."});
+    }
     const supervisorRead =
       req.method === "GET" &&
       /^\/(bootstrap|quality(?:\/[^/]+\/photo\/[^/]+)?|projects\/[^/]+|plant\/[^/]+\/(state|reference\/[^/]+)|files\/[^/]+|purchases\/[^/]+)\/?$/.test(
@@ -897,6 +902,28 @@ function register(app, { pool, authRequired }) {
       res.json({ enabled: req.body.enabled });
     }),
   );
+  router.get("/direction/:id", wrap(async (req, res) => {
+    assert(["admin", "directivo"].includes(req.user.role), "Consulta reservada a Dirección.", 403);
+    const project = await getProject(pool, req.params.id);
+    const {unit, title, stages, status, activeModelId} = project.data;
+    const records = (await pool.query(
+      "SELECT id,kind,folio,data FROM auteco_records WHERE project_id=$1 AND retired_at IS NULL AND kind IN ('task','inspection','change','material') ORDER BY folio",
+      [project.id]
+    )).rows;
+    const files = (await pool.query(
+      "SELECT id,kind,label,notes,created_at FROM auteco_files WHERE project_id=$1 AND kind='model' AND id=$2",
+      [project.id, activeModelId || null]
+    )).rows;
+    const decisions = (await pool.query(
+      "SELECT action,actor_name,created_at,after_data->>'title' AS title,after_data->>'notes' AS notes FROM auteco_audit WHERE project_id=$1 AND action IN ('calidad_autorizada','calidad_devuelta') ORDER BY id DESC LIMIT 50",
+      [project.id]
+    )).rows;
+    const revisions = (await pool.query(
+      "SELECT seq,title,instruction,approved_at FROM auteco_revisions WHERE source=$1 ORDER BY seq DESC",
+      [project.id]
+    )).rows;
+    res.json({project:{id:project.id,data:{unit,title,stages,status,activeModelId}},records,files,decisions,revisions});
+  }));
   router.get(
     "/bootstrap",
     wrap(async (req, res) => {
@@ -919,6 +946,18 @@ function register(app, { pool, authRequired }) {
           stages: STAGES,
         });
       }
+      if (req.user.role === "directivo") {
+        const projects = (await pool.query("SELECT id,data FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC")).rows;
+        const records = (await pool.query("SELECT project_id,kind,jsonb_build_object('status',data->>'status','parentId',data->>'parentId','stage',data->>'stage','weight',data->'weight','end',data->>'end','result',data->>'result') AS data,id FROM auteco_records WHERE retired_at IS NULL AND kind IN ('task','material','inspection')")).rows;
+        const byProject = new Map();
+        for (const row of records) {
+          if (!byProject.has(row.project_id)) byProject.set(row.project_id, []);
+          byProject.get(row.project_id).push(row);
+        }
+        return res.json({user:{id:req.user.id,nombre:req.user.nombre,role:"directivo"},projects:projects.map(p => ({
+          id:p.id,data:{unit:p.data.unit,title:p.data.title,status:p.data.status},metrics:metrics(p,byProject.get(p.id)||[])
+        }))});
+      }
       const technicians = (
         await pool.query(
           "SELECT id,nombre FROM users WHERE role='tecnico' AND lower(trim(empresa))='auteco' AND activo=true AND deleted_at IS NULL ORDER BY nombre,id",
@@ -931,7 +970,7 @@ function register(app, { pool, authRequired }) {
       ).rows;
       const records = (
         await pool.query(
-          "SELECT id,project_id,kind,jsonb_build_object('status',data->'status','weight',data->'weight','stage',data->'stage','parentId',data->'parentId','end',data->'end','result',data->'result') AS data FROM auteco_records WHERE kind IN ('task','material','inspection')",
+          "SELECT id,project_id,kind,jsonb_build_object('status',data->'status','weight',data->'weight','stage',data->'stage','parentId',data->'parentId','end',data->'end','result',data->'result') AS data FROM auteco_records WHERE retired_at IS NULL AND kind IN ('task','material','inspection')",
         )
       ).rows;
       res.json({
@@ -1639,6 +1678,10 @@ function register(app, { pool, authRequired }) {
         )
       ).rows[0];
       assert(f, "Archivo no encontrado.", 404);
+      if (req.user.role === "directivo") {
+        const project = await getProject(pool, f.project_id);
+        assert(f.kind === "model" && project.data.activeModelId === f.id, "Solo se puede consultar el simulador publicado.", 403);
+      }
       if (restricted(req)) {
         const authorized = await pool.query(
           `SELECT 1 FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE p.id=$1 AND p.data->>'status'<>'archivado' AND r.kind='task' AND r.data->>'technicianId'=$2 AND ((r.data->'evidence') ? $3 OR p.data->>'activeModelId'=$3 OR r.id=$4) LIMIT 1`,

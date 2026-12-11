@@ -78,6 +78,8 @@
     ["log", "≡", "Bitácora"],
     ["history", "↺", "Trazabilidad"],
     ["settings", "⚙", "Configuración"],
+    ["portfolio", "▦", "Panorama de fabricación"],
+    ["attention", "◎", "Prioridades de dirección"],
   ];
   const records = (kind) =>
       (S.bundle?.records || []).filter((r) => r.kind === kind),
@@ -196,6 +198,7 @@
       const boot = await api("/bootstrap");
       if (ticket !== S.loadId) return;
       if (!S.boot) {
+        if (boot.user.role === "directivo") S.view = "portfolio";
         try {
           const last = JSON.parse(
             sessionStorage.getItem("auteco:v2:" + boot.user.id) || "null",
@@ -236,8 +239,8 @@
         "";
       const [bundle, plantData, qualityData] = selected
         ? await Promise.all([
-            api("/projects/" + selected),
-            api("/plant/" + selected + "/state"),
+            boot.user.role === "directivo" ? api("/direction/" + selected) : api("/projects/" + selected),
+            boot.user.role === "directivo" ? null : api("/plant/" + selected + "/state"),
             boot.canReviewQuality && S.view === "inspection"
               ? api("/quality")
               : null,
@@ -245,6 +248,7 @@
         : [null, null];
       if (ticket !== S.loadId) return;
       if (S.projectId !== selected) {
+        S.modelId = "";
         S.stationFilter = "";
         S.techFilter = "";
       }
@@ -262,6 +266,9 @@
     }
   }
   function allowedView(view, boot = S.boot) {
+    const role = boot?.user?.role;
+    if (["portfolio","attention"].includes(view)) return ["admin","directivo"].includes(role);
+    if (role === "directivo") return ["floor","plant","overview","projects","board","material","inspection","change","model"].includes(view);
     if (boot?.floorSupervisor && ["settings", "history", "log"].includes(view))
       return false;
     return boot?.user?.role !== "tecnico" || ["floor", "model"].includes(view);
@@ -280,7 +287,7 @@
       )
       .join(
         "",
-      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
     try {
@@ -305,7 +312,7 @@
       inspection: ["passport", "Pasaporte de pruebas"],
       change: ["revisions", "Revisiones por unidad"],
     }[S.view];
-    if (related && S.bundle && !isTechnician())
+    if (related && S.bundle && !isTechnician() && S.boot.user.role !== "directivo")
       actions += plantButton(related[1], "open", related[0]);
     return `<div class="heading"><div><div class="kicker">${S.view === "projects" ? "LÍNEA DE PRODUCCIÓN" : esc(data().unit || "AUTECO") + " / FABRICACIÓN"}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="actions">${actions}</div></div>`;
   }
@@ -2568,8 +2575,82 @@
     doc.save("AUTECO_Pasaporte_" + unitLabel + ".pdf");
   }
 
+  function directionView() {
+    const project = S.boot.projects.find(p => p.id === S.projectId);
+    const metric = project?.metrics || {};
+    const tile = (label, value) => '<article class="card"><small>' + esc(label) +
+      '</small><h2>' + esc(value ?? 0) + '</h2></article>';
+    const grid = cards => '<div class="grid3">' + cards.join("") + '</div>';
+    const progress = value => '<progress max="100" value="' + esc(value || 0) +
+      '" aria-label="Avance liberado"></progress> <strong>' + esc(value || 0) + '%</strong>';
+    if (["portfolio","projects"].includes(S.view)) {
+      const portfolio = S.view === "portfolio";
+      return heading(portfolio ? "Panorama de fabricación" : "Autobuses",
+        portfolio ? "Avance liberado y obstáculos por unidad." : "Selecciona una unidad para consultar su jornada.") +
+        grid(S.boot.projects.map(p => '<article class="card"><small>' + esc(p.data.unit) +
+          '</small><h2>' + esc(p.data.title) + '</h2>' + status(p.data.status) +
+          (portfolio ? '<p>' + progress(p.metrics?.validated) + '</p><p>' +
+          esc(p.metrics?.blocked || 0) + ' bloqueos · ' + esc(p.metrics?.overdue || 0) + ' actividades vencidas</p>' : '') +
+          btn("Ver unidad","select-project",'data-id="' + esc(p.id) + '"',"small") +
+          (portfolio ? btn("Ver prioridades","direction-attention",'data-id="' + esc(p.id) + '"',"small") : "") + '</article>' )) +
+        (S.boot.projects.length ? '' : line("Sin unidades registradas."));
+    }
+    if (!project) return heading("Estado de planta","Sin unidades registradas.");
+    if (S.view === "model") return model();
+    const tasks = records("task").filter(r => r.data.status !== "cancelado");
+    const materials = records("material");
+    const inspections = records("inspection");
+    const changes = records("change");
+    const pending = tasks.filter(r => r.data.status === "inspeccion");
+    const blocked = tasks.filter(r => r.data.status === "bloqueado");
+    const unfinished = r => !["cancelado","liberado"].includes(r.data.status);
+    const day = today();
+    const late = tasks.filter(r => unfinished(r) && r.data.end && r.data.end < day);
+    const critical = materials.filter(r => r.data.critical && !["cancelado","entregado"].includes(r.data.status));
+    const group = (title, rows) => '<details class="panel" ' + (rows.length ? 'open' : '') + '><summary>' +
+      esc(title) + ' · ' + rows.length + '</summary>' + grid(rows.map(r => {
+        const d = r.data;
+        const details = r.kind === "change" ? [d.system,d.problem,d.solution,d.notes] :
+          r.kind === "material" ? [[d.quantity,d.unit].filter(Boolean).join(" "),d.needed && "Se requiere " + fmt(d.needed),d.notes] :
+          r.kind === "inspection" ? [find(d.taskId)?.data.title,d.notes] :
+          [d.station || stageName(d.stage),d.end && "Objetivo " + fmt(d.end),d.blockReason,d.instructions];
+        return '<article class="card"><small>' + esc(data().unit) + ' · #' + esc(r.folio) +
+          '</small><h3>' + esc(d.title) + '</h3>' + status(d.result || d.status) +
+          details.filter(Boolean).map(line).join("") + '</article>';
+      })) + '</details>';
+    const detailCards = (label, cards) => cards.length
+      ? '<details class="panel"><summary>' + esc(label) + ' · ' + cards.length + '</summary>' + grid(cards) + '</details>' : "";
+    const title = NAV.find(([key]) => key === S.view)?.[2];
+    const head = heading(title, esc([data().unit,data().title].filter(Boolean).join(" · ")));
+    switch (S.view) {
+      case "attention": return head + group("Actividades bloqueadas",blocked) + group("Fechas objetivo vencidas",late) +
+        group("Material crítico pendiente",critical) + group("En espera de calidad",pending);
+      case "inspection": return head + group("En espera de liberación",pending) + group("Inspecciones registradas",inspections) +
+        group("Actividades liberadas",tasks.filter(r => r.data.status === "liberado")) +
+        detailCards("Dictámenes recientes",(S.bundle.decisions || []).map(d => '<article class="card"><small>' +
+          esc(stamp(d.created_at)) + '</small><h3>' + esc(d.title) + '</h3>' +
+          line((d.action === "calidad_autorizada" ? "Liberó " : "Devolvió ") + d.actor_name) + line(d.notes) + '</article>'));
+      case "change": return head + group("Cambios de ingeniería registrados",changes) +
+        detailCards("Revisiones originadas en esta unidad",(S.bundle.revisions || []).map(r =>
+          '<article class="card"><small>Rev. ' + esc(r.seq) + '</small><h3>' + esc(r.title) + '</h3>' +
+          line(r.instruction) + line(r.approved_at ? "Aprobada · " + stamp(r.approved_at) : "Pendiente de aprobación") + '</article>'));
+      case "material": return head + group("Por surtir",materials.filter(r=>!["entregado","cancelado"].includes(r.data.status))) +
+        group("Entregados",materials.filter(r=>r.data.status==="entregado"));
+      case "floor": return head + group("En proceso o programado para hoy",tasks.filter(r => unfinished(r) &&
+        (r.data.status === "en_proceso" || (r.data.start && r.data.start <= day && (r.data.end || r.data.start) >= day)))) +
+        group("Bloqueos activos",blocked);
+      case "board": return head + ["pendiente","programado","en_proceso","bloqueado","inspeccion","liberado"].map(
+        state=>group(labels[state] || state,tasks.filter(r=>r.data.status===state))).join("");
+      case "plant": return head + grid((metric.stages || []).map(s => '<article class="card"><h3>' + esc(s.name) +
+        '</h3><p>' + esc(s.tasks) + ' actividades</p>' + progress(Math.round(s.validated)) + '</article>'));
+      default: return head + grid([tile("Avance ejecutado",(metric.executed || 0)+"%"),tile("Avance liberado",(metric.validated || 0)+"%"),
+        tile("Actividades",tasks.length),tile("Bloqueos",blocked.length),tile("En calidad",pending.length),tile("Materiales pendientes",metric.pendingMaterials)]);
+    }
+  }
+
   function view() {
     if (!allowedView(S.view)) S.view = "floor";
+    if (S.boot.user.role === "directivo" || ["portfolio","attention"].includes(S.view)) return directionView();
     if (isTechnician() && !S.bundle)
       return noData(
         "Aún no tienes asignaciones",
@@ -3540,6 +3621,11 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a === "direction-attention" && allowedView("attention")) {
+        S.view = "attention";
+        await load(b.dataset.id);
+        return;
+      }
       if (a === "supervisor-list") {
         await configureSupervisors();
         return;

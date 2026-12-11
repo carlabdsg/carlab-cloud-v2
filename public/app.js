@@ -192,7 +192,7 @@ if (ctx) {
   ctx.strokeStyle = '#111';
 }
 
-function roleName(role) { if (['ingenieria','produccion'].includes(role)) return 'Producción AUTECO'; if (role === 'tecnico') return 'Técnico AUTECO'; return ({ admin: 'Admin', operador: 'Operador', operativo: 'Operativo', supervisor: 'Supervisor', supervisor_flotas: 'Supervisor flotas' })[role] || role; }
+function roleName(role) { if (role === "directivo") return "Directivo AUTECO"; if (['ingenieria','produccion'].includes(role)) return 'Producción AUTECO'; if (role === 'tecnico') return 'Técnico AUTECO'; return ({ admin: 'Admin', operador: 'Operador', operativo: 'Operativo', supervisor: 'Supervisor', supervisor_flotas: 'Supervisor flotas' })[role] || role; }
 function isRole(...roles) { return state.user && roles.includes(state.user.role); }
 function selectedRadio(name) { return document.querySelector(`input[name="${name}"]:checked`)?.value || ''; }
 function fmtDate(value) { return value ? new Date(value).toLocaleString('es-MX') : '—'; }
@@ -916,7 +916,7 @@ function switchPanel(panel) {
 }
 
 function showDashboard() {
-  if (['ingenieria','produccion','tecnico'].includes(state.user?.role)) { location.replace('/auteco.html'); return; }
+  if (['ingenieria','produccion','tecnico','directivo'].includes(state.user?.role)) { location.replace('/auteco.html'); return; }
   const autecoNav=document.getElementById('navAutecoLink');if(autecoNav){const qc=state.user?.role==='supervisor' && String(state.user.empresa||'').trim().toLowerCase()==='auteco';autecoNav.classList.toggle('hidden',state.user?.role!=='admin'&&!qc);autecoNav.href=qc?'/auteco.html?calidad=1':'/auteco.html';autecoNav.textContent=qc?'AUTECO · Control de calidad':'AUTECO · Producción';}
   els.loginView?.classList.add('hidden'); els.dashboardView?.classList.remove('hidden');
   document.body.classList.toggle('operator-mode', state.user?.role === 'operador');
@@ -3578,7 +3578,7 @@ els.loginForm?.addEventListener('submit', async (e) => {
   e.preventDefault(); els.loginError?.classList.add('hidden');
   try {
     const data = await api.login(els.loginEmail.value.trim(), els.loginPassword.value);
-    state.token = data.token; localStorage.setItem('carlabToken', state.token); state.user = data.user; const acQrCode = new URLSearchParams(location.search).get('acqr'); if (/^[a-f0-9]{48}$/.test(acQrCode || '') && ['admin','supervisor_ac','supervisor'].includes(state.user.role)) { location.replace('/ac-unit.html?code=' + acQrCode + '&access=account'); return; } if (['ingenieria','produccion','tecnico'].includes(state.user.role)) { location.replace('/auteco.html'); return; } if (state.user.role === 'supervisor_ac') { location.replace('/ac-supervisor.html'); return; } showDashboard();
+    state.token = data.token; localStorage.setItem('carlabToken', state.token); state.user = data.user; const acQrCode = new URLSearchParams(location.search).get('acqr'); if (/^[a-f0-9]{48}$/.test(acQrCode || '') && ['admin','supervisor_ac','supervisor'].includes(state.user.role)) { location.replace('/ac-unit.html?code=' + acQrCode + '&access=account'); return; } if (['ingenieria','produccion','tecnico','directivo'].includes(state.user.role)) { location.replace('/auteco.html'); return; } if (state.user.role === 'supervisor_ac') { location.replace('/ac-supervisor.html'); return; } showDashboard();
     await loadCompanies();
     await loadGarantias();
     resetReportForm(); resetCompanyForm(); resetFleetForm(); await window.CarlabReportsUI?.sessionReady(); notify(`Bienvenido, ${state.user.nombre}.`);
@@ -3999,7 +3999,7 @@ els.fleetCancelBtn?.addEventListener('click', resetFleetForm);
 els.userRole?.addEventListener('change', () => {
   const role = els.userRole.value;
   const needsEmpresa = ['operador','supervisor','supervisor_flotas'].includes(role);
-  if (els.userEmpresa) { els.userEmpresa.disabled = !needsEmpresa; if (!needsEmpresa) els.userEmpresa.value = ['ingenieria','produccion','tecnico'].includes(role) ? 'auteco' : ''; }
+  if (els.userEmpresa) { els.userEmpresa.disabled = !needsEmpresa; if (!needsEmpresa) els.userEmpresa.value = ['ingenieria','produccion','tecnico','directivo'].includes(role) ? 'auteco' : ''; }
 });
 els.unitHistoryBtn?.addEventListener('click', renderUnitHistory);
 els.unitHistorySearchInput?.addEventListener('input', () => paintUnitHistory(state.unitHistoryRows || []));
@@ -4110,7 +4110,7 @@ els.userForm?.addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
     const role = els.userRole.value;
-    const payload = { nombre: els.userNombre.value.trim(), email: els.userEmail.value.trim(), role, empresa: ['ingenieria','produccion','tecnico'].includes(role) ? 'auteco' : (['operador','supervisor','supervisor_flotas'].includes(role) ? els.userEmpresa.value.trim() : ''), telefono: els.userTelefono.value.trim(), password: els.userPassword.value };
+    const payload = { nombre: els.userNombre.value.trim(), email: els.userEmail.value.trim(), role, empresa: ['ingenieria','produccion','tecnico','directivo'].includes(role) ? 'auteco' : (['operador','supervisor','supervisor_flotas'].includes(role) ? els.userEmpresa.value.trim() : ''), telefono: els.userTelefono.value.trim(), password: els.userPassword.value };
     if (state.editingUserId) { await api.updateUser(state.editingUserId, payload); notify('Usuario actualizado.'); }
     else { await api.createUser(payload); notify('Usuario creado.'); }
     resetUserForm(); await loadUsers();
@@ -4134,7 +4134,7 @@ els.companyForm?.addEventListener('submit', async (e) => {
 (async function init() {
   if (!state.token) return showLogin();
   try {
-    const data = await api.me(); state.user = data.user; const acQrCode = new URLSearchParams(location.search).get('acqr'); if (/^[a-f0-9]{48}$/.test(acQrCode || '') && ['admin','supervisor_ac','supervisor'].includes(state.user.role)) { location.replace('/ac-unit.html?code=' + acQrCode + '&access=account'); return; } if (['ingenieria','produccion','tecnico'].includes(state.user.role)) { location.replace('/auteco.html'); return; } if (state.user.role === 'supervisor_ac') { location.replace('/ac-supervisor.html'); return; } showDashboard();
+    const data = await api.me(); state.user = data.user; const acQrCode = new URLSearchParams(location.search).get('acqr'); if (/^[a-f0-9]{48}$/.test(acQrCode || '') && ['admin','supervisor_ac','supervisor'].includes(state.user.role)) { location.replace('/ac-unit.html?code=' + acQrCode + '&access=account'); return; } if (['ingenieria','produccion','tecnico','directivo'].includes(state.user.role)) { location.replace('/auteco.html'); return; } if (state.user.role === 'supervisor_ac') { location.replace('/ac-supervisor.html'); return; } showDashboard();
     await Promise.allSettled([loadCompanies(), loadGarantias()]);
     if (!window.CarlabReportsUI) { await loadSchedules(''); renderCommandSidePanels(); }
     resetReportForm(); resetCompanyForm(); resetFleetForm(); await window.CarlabReportsUI?.sessionReady();
