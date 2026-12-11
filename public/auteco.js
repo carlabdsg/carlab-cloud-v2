@@ -100,8 +100,37 @@
         dateStyle: "short",
         timeStyle: "short",
       });
+  const supervisorWriteActions = new Set([
+    "new",
+    "project-new",
+    "project-edit",
+    "project-clone",
+    "upload",
+    "floor-state",
+    "floor-block",
+    "floor-commit",
+    "floor-photo",
+    "task-remove",
+    "model-publish",
+    "stages",
+    "purchase-approve",
+    "plant-apply",
+    "plant-shift",
+    "plant-scenario",
+    "plant-propose",
+    "plant-approve",
+    "plant-verify",
+    "plant-check",
+    "plant-kit",
+    "plant-publish",
+    "plant-build",
+    "plant-fix",
+    "plant-trial",
+  ]);
   const btn = (label, action, extra = "", cls = "") =>
-    `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
+    S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action)
+      ? ""
+      : `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const opt = (value, label, selected) =>
     `<option value="${esc(value)}" ${String(value) === String(selected) ? "selected" : ""}>${esc(label)}</option>`;
   const options = (items, selected) =>
@@ -164,26 +193,7 @@
     const ticket = ++S.loadId;
     $("#app")?.setAttribute("aria-busy", "true");
     try {
-      if (new URLSearchParams(location.search || "").get("calidad") === "1") {
-        const desk = await api("/quality");
-        if (ticket !== S.loadId) return;
-        S.qualityDesk = desk;
-        S.boot = { user: desk.user };
-        S.view = "inspection";
-        $("#app").innerHTML =
-          '<main class="workspace"><div class="heading"><div><small>AUTECO</small><h1>Control de calidad</h1></div><div class="actions"><a class="button" href="/">Volver a CARLAB</a>' +
-          btn("Actualizar", "refresh") +
-          "</div></div>" +
-          reviewPanel() +
-          decisionHistory(desk.decisions) +
-          "</main>";
-        return;
-      }
       const boot = await api("/bootstrap");
-      if (boot.qualityOnly) {
-        location.replace("/auteco.html?calidad=1");
-        return;
-      }
       if (ticket !== S.loadId) return;
       if (!S.boot) {
         try {
@@ -201,6 +211,14 @@
           }
         } catch {}
       }
+      if (
+        !S.boot &&
+        new URLSearchParams(location.search || "").get("calidad") === "1" &&
+        boot.canReviewQuality
+      )
+        S.view = "inspection";
+      if (!allowedView(S.view, boot))
+        S.view = boot.floorSupervisor ? "inspection" : "floor";
       const qr = !S.boot ? qrEntry() : "";
       if (qr) {
         if (!boot.projects.some((p) => p.id === qr))
@@ -216,10 +234,13 @@
         boot.projects.find((p) => p.data.status === "activo")?.id ||
         boot.projects[0]?.id ||
         "";
-      const [bundle, plantData] = selected
+      const [bundle, plantData, qualityData] = selected
         ? await Promise.all([
             api("/projects/" + selected),
             api("/plant/" + selected + "/state"),
+            boot.canReviewQuality && S.view === "inspection"
+              ? api("/quality")
+              : null,
           ])
         : [null, null];
       if (ticket !== S.loadId) return;
@@ -227,6 +248,7 @@
         S.stationFilter = "";
         S.techFilter = "";
       }
+      S.qualityData = qualityData;
       S.plant = plantData;
       S.scenario = S.nextScenario?.unit === selected ? S.nextScenario : null;
       S.nextScenario = null;
@@ -239,10 +261,18 @@
       if (ticket === S.loadId) $("#app")?.setAttribute("aria-busy", "false");
     }
   }
+  function allowedView(view, boot = S.boot) {
+    if (boot?.floorSupervisor && ["settings", "history", "log"].includes(view))
+      return false;
+    return boot?.user?.role !== "tecnico" || ["floor", "model"].includes(view);
+  }
+  function canReview() {
+    return S.boot?.canReviewQuality === true || S.boot?.user?.role === "admin";
+  }
   function shell() {
     const u = S.boot.user;
     return `<div class="layout"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">OPERACIÓN</div>${NAV.filter(
-      ([v]) => !isTechnician() || ["floor", "model"].includes(v),
+      ([v]) => allowedView(v),
     )
       .map(
         ([v, i, n], idx) =>
@@ -250,7 +280,7 @@
       )
       .join(
         "",
-      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : isTechnician() ? "Técnico · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
     try {
@@ -793,7 +823,7 @@
         .filter((s) => s !== "cancelado")
         .map((s) => {
           const rows = filteredTasks().filter((r) => r.data.status === s);
-          return `<section class="lane" data-lane="${s}"><h3>${labels[s]} <span>${rows.length}</span></h3>${rows.map((r) => `<article class="task-card" draggable="true" data-drag="${r.id}"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><h3>${esc(r.data.title)}</h3><p>${esc(stageName(r.data.stage))}</p>${status(r.data.priority)}<p>${esc(r.data.blockReason || "")}</p><footer><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}<br>${fmt(r.data.end)}</small>${btn("Abrir", "edit", `data-id="${r.id}"`)}</footer></article>`).join("")}</section>`;
+          return `<section class="lane" data-lane="${s}"><h3>${labels[s]} <span>${rows.length}</span></h3>${rows.map((r) => `<article class="task-card" draggable="${S.boot.user.role !== "supervisor"}" data-drag="${r.id}"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><h3>${esc(r.data.title)}</h3><p>${esc(stageName(r.data.stage))}</p>${status(r.data.priority)}<p>${esc(r.data.blockReason || "")}</p><footer><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}<br>${fmt(r.data.end)}</small>${btn("Abrir", "edit", `data-id="${r.id}"`)}</footer></article>`).join("")}</section>`;
         })
         .join("")}</div>`
     );
@@ -1014,7 +1044,8 @@
     );
   }
   function reviewRows() {
-    if (S.qualityDesk) return S.qualityDesk.queue;
+    if (S.qualityData)
+      return S.qualityData.queue.filter((t) => t.project_id === S.projectId);
     if (!openUnit()) return [];
     const submissions = new Map();
     for (const h of S.bundle.history || [])
@@ -1108,11 +1139,10 @@
         ),
       )
       .join("");
-    const actions =
-      S.qualityDesk || S.boot.user.role === "admin"
-        ? btn("Liberar actividad", "qc-approve", attr, "primary") +
-          btn("Regresar a producción", "qc-reject", attr, "qc-return")
-        : "";
+    const actions = canReview()
+      ? btn("Liberar actividad", "qc-approve", attr, "primary") +
+        btn("Regresar a producción", "qc-reject", attr, "qc-return")
+      : "";
     dialog(
       "HR-" + esc(t.folio) + " · " + esc(t.title),
       '<dl class="qc-facts">' +
@@ -1138,7 +1168,12 @@
             '</div><div id="qcImage" aria-live="polite"></div>'
           : line("Sin fotos adjuntas.")),
       null,
-      actions,
+      actions ||
+        line(
+          "Cuenta: " +
+            (S.boot.user.nombre || "") +
+            " · Consulta. Admin puede habilitar la supervisión de esta cuenta en Configuración → Supervisores de planta.",
+        ),
     );
   }
   function decisionHistory(rows) {
@@ -1180,10 +1215,9 @@
       const key = b.dataset.file;
       panel.dataset.file = key;
       panel.textContent = "Cargando foto…";
-      const path =
-        S.qualityDesk || S.boot.user.role === "admin"
-          ? "/quality/" + t.id + "/photo/" + key
-          : "/files/" + key;
+      const path = canReview()
+        ? "/quality/" + t.id + "/photo/" + key
+        : "/files/" + key;
       try {
         const blob = await api(path, { binary: true });
         if (panel !== $("#qcImage") || panel.dataset.file !== key) return;
@@ -1226,6 +1260,7 @@
           },
         }),
       approve ? "Confirmar liberación" : "Confirmar regreso a producción",
+      true,
     );
     $("#editor").classList.add("qc-confirm");
   }
@@ -1291,7 +1326,7 @@
             ),
           )
         : "") +
-      (!S.boot.canValidate && kind === "inspection"
+      (!canReview() && kind === "inspection"
         ? '<div class="notice">Ingeniería registra inspecciones y evidencias. Supervisor de AUTECO o Admin emite el dictamen y libera las actividades.</div>'
         : "") +
       content
@@ -1322,12 +1357,47 @@
       `<section class="panel">${S.bundle.history.map((h) => `<div class="row-item"><span class="dot"></span><div class="body"><h3>${esc(h.action.replaceAll("_", " "))}</h3><p>${esc(h.actor_name)} · ${stamp(h.created_at)}</p><details class="audit"><summary>Ver cambio registrado</summary><pre>${esc(JSON.stringify({ anterior: h.before_data, nuevo: h.after_data }, null, 2))}</pre></details></div></div>`).join("")}</section>`
     );
   }
+  async function configureSupervisors() {
+    const users = await api("/supervisors");
+    dialog(
+      "Supervisores de planta",
+      line(
+        "Elige la cuenta que usa la tablet. La supervisión permite dictaminar Calidad y conserva las pantallas operativas.",
+      ) +
+        (users.length
+          ? users
+              .map((u) =>
+                card(
+                  u.nombre,
+                  line(u.email) +
+                    line(u.enabled ? "Supervisor de planta" : "Producción"),
+                  btn(
+                    u.enabled ? "Quitar supervisión" : "Habilitar supervisión",
+                    "supervisor-set",
+                    'data-id="' +
+                      esc(u.id) +
+                      '" data-enabled="' +
+                      !u.enabled +
+                      '"',
+                    "small",
+                  ),
+                ),
+              )
+              .join("")
+          : line(
+              "No hay cuentas activas de Producción o Ingeniería de AUTECO.",
+            )),
+    );
+  }
   function settings() {
     return (
       heading(
         "Expediente y configuración",
         "Información técnica, etapas de fabricación y plantilla para la siguiente unidad.",
-        btn("Editar expediente", "project-edit") +
+        (S.boot.user.role === "admin"
+          ? btn("Supervisores de planta", "supervisor-list")
+          : "") +
+          btn("Editar expediente", "project-edit") +
           btn("Crear desde esta unidad", "project-clone", "", "primary"),
       ) +
       `<div class="grid2"><section class="panel"><h2>${esc(data().title)}</h2><div class="unit-meta">${[
@@ -1850,8 +1920,8 @@
               : "Corrección abierta"),
     );
   }
-  function plantForm(title, content, handler, label) {
-    let form = formWrap(content);
+  function plantForm(title, content, handler, label, quality = false) {
+    let form = formWrap(content, "", quality);
     if (label)
       form = form.replace(
         'class="primary">Guardar',
@@ -2499,6 +2569,7 @@
   }
 
   function view() {
+    if (!allowedView(S.view)) S.view = "floor";
     if (isTechnician() && !S.bundle)
       return noData(
         "Aún no tienes asignaciones",
@@ -2630,7 +2701,14 @@
       });
     }
   }
-  function formWrap(content, extra = "") {
+  function formWrap(content, extra = "", quality = false) {
+    if (S.boot?.user.role === "supervisor" && !quality)
+      return (
+        '<fieldset disabled class="form-grid">' +
+        content +
+        "</fieldset>" +
+        btn("Cerrar", "close")
+      );
     return `<form id="editForm"><div class="form-grid">${content}</div><div id="formError" class="form-error" role="alert"></div><div class="form-footer"><small>Los cambios se guardan al confirmar.<br>Las fechas usan la zona de Mazatlán.</small><div class="actions">${extra}${btn("Cancelar", "close")}<button type="submit" class="primary">Guardar</button></div></div></form>`;
   }
   const taskOptions = () => [
@@ -3451,6 +3529,19 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a === "supervisor-list") {
+        await configureSupervisors();
+        return;
+      }
+      if (a === "supervisor-set") {
+        b.disabled = true;
+        await api("/supervisors/" + b.dataset.id, {
+          method: "PUT",
+          body: { enabled: b.dataset.enabled === "true" },
+        });
+        await configureSupervisors();
+        return;
+      }
       if (a.startsWith("qc-")) {
         await qualityAction(a, b);
         return;
@@ -3493,7 +3584,7 @@
         $("#editForm").dataset.dirty = "true";
       } else if (a === "view") {
         releaseModel();
-        if (S.qualityDesk) return;
+        if (!allowedView(b.dataset.view)) return;
         S.view = b.dataset.view;
         S.search = "";
         S.techFilter = "";

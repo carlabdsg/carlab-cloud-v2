@@ -396,6 +396,7 @@ CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT 
 ALTER TABLE auteco_files ADD COLUMN IF NOT EXISTS revision_task TEXT REFERENCES auteco_records(id);
 CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS auteco_floor_supervisors(user_id TEXT PRIMARY KEY REFERENCES users(id), active BOOLEAN NOT NULL, changed_by TEXT NOT NULL, changed_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
 `;
 function register(app, { pool, authRequired }) {
@@ -413,22 +414,47 @@ function register(app, { pool, authRequired }) {
     Promise.resolve()
       .then(() => fn(req, res))
       .catch(next);
-  router.use(authRequired, (req, res, next) =>
-    canAccess(req.user) ||
-    (req.user.role === "supervisor" &&
-      company(req.user.empresa) === "auteco" &&
-      ((req.method === "GET" && req.path === "/bootstrap") ||
-        (req.method === "GET" &&
-          /^\/quality(?:\/[^/]+\/photo\/[^/]+)?\/?$/.test(req.path)) ||
-        (req.method === "POST" &&
-          /^\/quality\/[^/]+\/decision\/?$/.test(req.path))))
-      ? next()
-      : res.status(403).json({ error: "Acceso reservado a AUTECO." }),
-  );
+  const companySupervisor = (user) =>
+    user.role === "supervisor" && company(user.empresa) === "auteco";
+  const productionProfile = (user) =>
+    ["produccion", "ingenieria"].includes(user.role) &&
+    company(user.empresa) === "auteco";
+  router.use(authRequired, (req, res, next) => {
+    const supervisorRead =
+      req.method === "GET" &&
+      /^\/(bootstrap|quality(?:\/[^/]+\/photo\/[^/]+)?|projects\/[^/]+|plant\/[^/]+\/(state|reference\/[^/]+)|files\/[^/]+|purchases\/[^/]+)\/?$/.test(
+        req.path,
+      );
+    const decide =
+      req.method === "POST" && /^\/quality\/[^/]+\/decision\/?$/.test(req.path);
+    if (
+      canAccess(req.user) ||
+      (companySupervisor(req.user) && (supervisorRead || decide))
+    )
+      return next();
+    return res.status(403).json({ error: "Acceso reservado a AUTECO." });
+  });
   router.use((req, res, next) =>
     ready()
-      .then(() => {
+      .then(async () => {
         res.set("Cache-Control", "no-store");
+        req.floorSupervisor =
+          companySupervisor(req.user) ||
+          (productionProfile(req.user) &&
+            !!(
+              await pool.query(
+                "SELECT 1 FROM auteco_floor_supervisors WHERE user_id=$1 AND active=true",
+                [req.user.id],
+              )
+            ).rowCount);
+        if (
+          req.floorSupervisor &&
+          req.method === "PATCH" &&
+          /^\/projects\/[^/]+\/?$/.test(req.path)
+        )
+          return res
+            .status(403)
+            .json({ error: "Configuración reservada a administración." });
         next();
       })
       .catch(next),
@@ -508,7 +534,17 @@ function register(app, { pool, authRequired }) {
     );
     return d;
   }
-  async function validateRecord(db, project, records, kind, d, id, user, old) {
+  async function validateRecord(
+    db,
+    project,
+    records,
+    kind,
+    d,
+    id,
+    user,
+    old,
+    qualityDecision = false,
+  ) {
     const tasks = records.filter((r) => r.kind === "task");
     const task = (t) => tasks.find((r) => r.id === t);
     if (d.taskId)
@@ -643,8 +679,7 @@ function register(app, { pool, authRequired }) {
           409,
         );
         assert(
-          user.role === "admin" ||
-            (user.role === "supervisor" && company(user.empresa) === "auteco"),
+          user.role === "admin" || qualityDecision,
           "Se requiere autorización de Calidad.",
           403,
         );
@@ -806,11 +841,42 @@ function register(app, { pool, authRequired }) {
     );
   }
   router.get(
+    "/supervisors",
+    wrap(async (req, res) => {
+      assert(
+        req.user.role === "admin",
+        "Solo Admin administra supervisores.",
+        403,
+      );
+      res.json(
+        (
+          await pool.query(
+            "SELECT u.id,u.nombre,u.email,COALESCE(s.active,false) AS enabled FROM users u LEFT JOIN auteco_floor_supervisors s ON s.user_id=u.id WHERE u.role IN ('produccion','ingenieria') AND lower(trim(u.empresa))='auteco' AND u.activo=true AND u.deleted_at IS NULL ORDER BY u.nombre,u.email",
+          )
+        ).rows,
+      );
+    }),
+  );
+  router.put(
+    "/supervisors/:id",
+    wrap(async (req, res) => {
+      assert(
+        req.user.role === "admin",
+        "Solo Admin administra supervisores.",
+        403,
+      );
+      assert(typeof req.body.enabled === "boolean", "Selecciona el permiso.");
+      const result = await pool.query(
+        "INSERT INTO auteco_floor_supervisors(user_id,active,changed_by) SELECT id,$2,$3 FROM users WHERE id=$1 AND role IN ('produccion','ingenieria') AND lower(trim(empresa))='auteco' AND activo=true AND deleted_at IS NULL ON CONFLICT(user_id) DO UPDATE SET active=EXCLUDED.active,changed_by=EXCLUDED.changed_by,changed_at=now() RETURNING user_id",
+        [req.params.id, req.body.enabled, req.user.id],
+      );
+      assert(result.rowCount, "Cuenta de planta no disponible.", 404);
+      res.json({ enabled: req.body.enabled });
+    }),
+  );
+  router.get(
     "/bootstrap",
     wrap(async (req, res) => {
-      if (req.user.role === "supervisor")
-        return res.json({ qualityOnly: true });
-
       if (restricted(req)) {
         const projects = (
           await pool.query(
@@ -853,6 +919,8 @@ function register(app, { pool, authRequired }) {
           empresa: req.user.empresa,
         },
         technicians,
+        floorSupervisor: !!req.floorSupervisor,
+        canReviewQuality: !!req.floorSupervisor || req.user.role === "admin",
         canValidate: req.user.role === "admin",
         canPublish: req.user.role === "admin",
         stages: STAGES,
@@ -1000,15 +1068,19 @@ function register(app, { pool, authRequired }) {
           [project.id],
         )
       ).rows;
-      const history = (
-        await pool.query(
-          "SELECT id,record_id,actor_name,action,created_at,before_data,after_data FROM auteco_audit WHERE project_id=$1 ORDER BY id DESC LIMIT 100",
-          [project.id],
-        )
-      ).rows;
+      const history = req.floorSupervisor
+        ? []
+        : (
+            await pool.query(
+              "SELECT id,record_id,actor_name,action,created_at,before_data,after_data FROM auteco_audit WHERE project_id=$1 ORDER BY id DESC LIMIT 100",
+              [project.id],
+            )
+          ).rows;
       res.json({
         project,
-        records,
+        records: req.floorSupervisor
+          ? records.filter((r) => r.kind !== "log")
+          : records,
         files,
         history,
         metrics: metrics(project, records),
@@ -1153,6 +1225,11 @@ function register(app, { pool, authRequired }) {
         );
       const kind = old?.kind || req.body.kind,
         id = old?.id || randomUUID();
+      assert(
+        !(req.floorSupervisor && kind === "log"),
+        "Bitácora reservada a administración.",
+        403,
+      );
       if (restricted(req)) {
         assert(mine(old, req), "Actividad no asignada a tu cuenta.", 403);
         technicalTransition(old.data, req.body.data || {});
@@ -1556,13 +1633,12 @@ function register(app, { pool, authRequired }) {
       res.send(Buffer.from(f.bytes));
     }),
   );
-  const qualityReviewer = (user) =>
-    user.role === "admin" ||
-    (user.role === "supervisor" && company(user.empresa) === "auteco");
+  const qualityReviewer = (req) =>
+    req.floorSupervisor || req.user.role === "admin";
   router.get(
     "/quality",
     wrap(async (req, res) => {
-      assert(qualityReviewer(req.user), "Acceso reservado a Calidad.", 403);
+      assert(qualityReviewer(req), "Acceso reservado a Calidad.", 403);
       const queue = (
         await pool.query(`SELECT t.id,t.folio,t.version,t.project_id,t.data->>'title' AS title,
       COALESCE(NULLIF(t.data->>'station',''),(SELECT s->>'name' FROM jsonb_array_elements(p.data->'stages') s WHERE s->>'id'=t.data->>'stage' LIMIT 1)) AS station,
@@ -1588,7 +1664,7 @@ function register(app, { pool, authRequired }) {
   router.get(
     "/quality/:id/photo/:file",
     wrap(async (req, res) => {
-      assert(qualityReviewer(req.user), "Acceso reservado a Calidad.", 403);
+      assert(qualityReviewer(req), "Acceso reservado a Calidad.", 403);
       const f = (
         await pool.query(
           `SELECT f.mime,f.bytes FROM auteco_files f JOIN auteco_records t ON t.project_id=f.project_id JOIN auteco_projects p ON p.id=t.project_id WHERE t.id=$1 AND f.id=$2 AND f.kind='evidence' AND t.kind='task' AND t.data->>'status'='inspeccion' AND t.retired_at IS NULL AND (t.data->'evidence') ? f.id AND p.company='auteco'`,
@@ -1606,7 +1682,7 @@ function register(app, { pool, authRequired }) {
     "/quality/:id/decision",
     wrap(async (req, res) => {
       assert(
-        qualityReviewer(req.user),
+        qualityReviewer(req),
         "Solo Supervisor de AUTECO o Admin puede autorizar.",
         403,
       );
@@ -1700,6 +1776,7 @@ function register(app, { pool, authRequired }) {
               t.id,
               req.user,
               t.data,
+              true,
             );
           }
           await db.query(
