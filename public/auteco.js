@@ -164,6 +164,21 @@
     const ticket = ++S.loadId;
     $("#app")?.setAttribute("aria-busy", "true");
     try {
+      if (new URLSearchParams(location.search || "").get("calidad") === "1") {
+        const desk = await api("/quality");
+        if (ticket !== S.loadId) return;
+        S.qualityDesk = desk;
+        S.boot = { user: desk.user };
+        S.view = "inspection";
+        $("#app").innerHTML =
+          '<main class="workspace"><div class="heading"><div><small>AUTECO</small><h1>Control de calidad</h1></div><div class="actions"><a class="button" href="/">Volver a CARLAB</a>' +
+          btn("Actualizar", "refresh") +
+          "</div></div>" +
+          reviewPanel() +
+          decisionHistory(desk.decisions) +
+          "</main>";
+        return;
+      }
       const boot = await api("/bootstrap");
       if (ticket !== S.loadId) return;
       if (!S.boot) {
@@ -204,6 +219,10 @@
           ])
         : [null, null];
       if (ticket !== S.loadId) return;
+      if (S.projectId !== selected) {
+        S.stationFilter = "";
+        S.techFilter = "";
+      }
       S.plant = plantData;
       S.scenario = S.nextScenario?.unit === selected ? S.nextScenario : null;
       S.nextScenario = null;
@@ -256,29 +275,69 @@
       actions += plantButton(related[1], "open", related[0]);
     return `<div class="heading"><div><div class="kicker">${S.view === "projects" ? "LÍNEA DE PRODUCCIÓN" : esc(data().unit || "AUTECO") + " / FABRICACIÓN"}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="actions">${actions}</div></div>`;
   }
+  const foldText = (v) =>
+    String(v || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
   function filteredTasks() {
-    const q = S.search.toLowerCase();
-    return records("task").filter(
-      (r) =>
-        (!S.stage || r.data.stage === S.stage) &&
-        (!S.status
-          ? r.data.status !== "cancelado"
-          : r.data.status === S.status) &&
-        (!q ||
-          [
-            r.data.title,
-            assignedName(r),
-            r.data.owner,
-            r.folio,
-            r.data.instructions,
-          ]
-            .join(" ")
-            .toLowerCase()
-            .includes(q)),
-    );
+    const q = foldText(S.search);
+    return records("task")
+      .filter(
+        (r) =>
+          (!S.techFilter ||
+            r.data.technicianId === S.techFilter ||
+            (!r.data.technicianId && r.data.personId === S.techFilter)) &&
+          (!S.stationFilter ||
+            (r.data.station || stageName(r.data.stage)) === S.stationFilter) &&
+          (!S.stage || r.data.stage === S.stage) &&
+          (!S.status
+            ? r.data.status !== "cancelado"
+            : r.data.status === S.status) &&
+          (!q ||
+            foldText(
+              [
+                r.data.station,
+                stageName(r.data.stage),
+                r.data.title,
+                assignedName(r),
+                r.data.owner,
+                r.folio,
+                r.data.instructions,
+              ].join(" "),
+            ).includes(q)),
+      )
+      .sort(
+        (a, b) =>
+          (a.data.processOrder ?? Infinity) -
+            (b.data.processOrder ?? Infinity) ||
+          Number(a.folio) - Number(b.folio),
+      );
   }
   function taskToolbar() {
-    return `<div class="toolbar"><input type="search" id="taskSearch" placeholder="Buscar actividad, responsable o folio…" value="${esc(S.search)}" aria-label="Buscar actividad"><select id="stageFilter" aria-label="Filtrar etapa">${opt("", "Todas las etapas", S.stage)}${options(
+    const tasks = records("task"),
+      stations = [
+        ...new Set(tasks.map((r) => r.data.station || stageName(r.data.stage))),
+      ].sort((a, b) => a.localeCompare(b, "es"));
+    const people = new Map(
+      tasks
+        .filter((t) => t.data.technicianId || t.data.personId)
+        .map((t) => [t.data.technicianId || t.data.personId, assignedName(t)]),
+    );
+    const filters =
+      '<select id="stationFilter" aria-label="Estación">' +
+      opt("", "Todas las estaciones", S.stationFilter) +
+      options(stations, S.stationFilter) +
+      "</select>" +
+      (isTechnician()
+        ? ""
+        : '<select id="technicianFilter" aria-label="Técnico">' +
+          opt("", "Todos los técnicos", S.techFilter) +
+          options([...people], S.techFilter) +
+          "</select>");
+
+    return `<div class="toolbar"><input type="search" id="taskSearch" placeholder="Buscar estación, técnico o actividad…" value="${esc(S.search)}" aria-label="Buscar estación, técnico o actividad">${filters}<select id="stageFilter" aria-label="Filtrar etapa">${opt("", "Todas las etapas", S.stage)}${options(
       stages().map((s) => [s.id, s.name]),
       S.stage,
     )}</select><select id="statusFilter" aria-label="Filtrar estado">${opt("", "Estados activos", S.status)}${options(S.boot.states, S.status)}</select></div>`;
@@ -290,6 +349,9 @@
   }
   function assignedName(task) {
     return (
+      (isTechnician() && S.boot.user.id === task.data.technicianId
+        ? S.boot.user.nombre
+        : "") ||
       S.boot.technicians?.find((user) => user.id === task.data.technicianId)
         ?.nombre ||
       find(task.data.personId)?.data.title ||
@@ -353,9 +415,16 @@
         "small",
       ),
     );
+    if (
+      S.view === "tasks" &&
+      !isTechnician() &&
+      !["inspeccion", "liberado"].includes(d.status) &&
+      openUnit()
+    )
+      actions.push(btn("Eliminar", "task-remove", idAttr, "small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
-    return `<article class="work-ticket ${esc(d.status)}"><header><small>HR-${esc(task.folio)} · ${esc(stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
   }
   function isCommitted(t) {
     return (t.data.weekCommitments || "")
@@ -363,7 +432,7 @@
       .includes(weekStart(S.weekDate || today()));
   }
   function floorView() {
-    const all = records("task"),
+    const all = filteredTasks(),
       active = all.filter(
         (r) => !["liberado", "cancelado"].includes(r.data.status),
       );
@@ -396,7 +465,7 @@
               btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
       ) +
       `<section class="shift-summary"><div><small>SEMANA DEL ${esc(fmt(weekStart(S.weekDate || now)).toUpperCase())}</small><h2>${released} de ${weekly.length} actividades liberadas</h2><div class="shift-meter"><i style="width:${weekly.length ? (100 * released) / weekly.length : 0}%"></i></div></div><label>Consultar semana<input type="date" id="weekPicker" value="${esc(S.weekDate || now)}"></label></section>
-      <div class="filter-strip" aria-label="Filtrar actividades">${tabs.map(([key, title, rows]) => btn(title + " <b>" + rows.length + "</b>", "floor-filter", 'data-filter="' + key + '" aria-pressed="' + (key === filter) + '"', key === filter ? "selected" : "")).join("")}</div>
+      ${taskToolbar()}<div class="filter-strip" aria-label="Filtrar actividades">${tabs.map(([key, title, rows]) => btn(title + " <b>" + rows.length + "</b>", "floor-filter", 'data-filter="' + key + '" aria-pressed="' + (key === filter) + '"', key === filter ? "selected" : "")).join("")}</div>
       <div class="ticket-grid">${chosen
         .slice(0, S.floorLimit || 24)
         .map(taskCard)
@@ -937,6 +1006,176 @@
           ))
     );
   }
+  function reviewRows() {
+    if (S.qualityDesk) return S.qualityDesk.queue;
+    if (!openUnit()) return [];
+    const submissions = new Map();
+    for (const h of S.bundle.history || [])
+      if (
+        !submissions.has(h.record_id) &&
+        h.after_data?.status === "inspeccion" &&
+        h.before_data?.status !== "inspeccion"
+      )
+        submissions.set(h.record_id, h);
+    return records("task")
+      .filter((t) => t.data.status === "inspeccion")
+      .map((t) => ({
+        id: t.id,
+        folio: t.folio,
+        version: t.version,
+        title: t.data.title,
+        unit: data().unit,
+        sender: submissions.get(t.id)?.actor_name,
+        sent_at: submissions.get(t.id)?.created_at,
+        station: t.data.station || stageName(t.data.stage),
+        technician: assignedName(t),
+        instructions: t.data.instructions,
+        evidence: t.data.evidence || [],
+        checks: records("inspection")
+          .filter((c) => c.data.taskId === t.id)
+          .map((c) => ({ ...c.data, id: c.id, version: c.version })),
+      }));
+  }
+  function reviewPanel() {
+    const rows = reviewRows();
+    return (
+      "<h2>Hojas pendientes de autorización · " +
+      rows.length +
+      "</h2>" +
+      cards(
+        rows.map((t) =>
+          card(
+            t.title,
+            line([t.station, t.technician].filter(Boolean).join(" · ")) +
+              (t.sender
+                ? line("Envió " + t.sender + " · " + purchaseStamp(t.sent_at))
+                : "") +
+              detail(
+                "Ver instrucción e inspecciones",
+                line(t.instructions || "Sin instrucción adicional.") +
+                  (t.checks || [])
+                    .map((c) =>
+                      line(
+                        c.title +
+                          " · " +
+                          (labels[c.result] || c.result) +
+                          (c.notes ? " · " + c.notes : ""),
+                      ),
+                    )
+                    .join("") +
+                  (t.evidence || [])
+                    .map((id, i) =>
+                      btn(
+                        "Foto " + (i + 1),
+                        "qc-photo",
+                        'data-id="' +
+                          esc(t.id) +
+                          '" data-file="' +
+                          esc(id) +
+                          '"',
+                        "small",
+                      ),
+                    )
+                    .join(""),
+              ),
+            S.qualityDesk || S.boot.user.role === "admin"
+              ? btn(
+                  "Autorizar",
+                  "qc-approve",
+                  'data-id="' + esc(t.id) + '"',
+                  "small primary",
+                ) +
+                  btn(
+                    "Devolver a producción",
+                    "qc-reject",
+                    'data-id="' + esc(t.id) + '"',
+                    "small",
+                  )
+              : "",
+            t.unit + " · HR-" + t.folio,
+          ),
+        ),
+        "No hay actividades en inspección.",
+      )
+    );
+  }
+  function decisionHistory(rows) {
+    return rows.length
+      ? detail(
+          "Dictámenes recientes",
+          rows
+            .map((d) =>
+              line(
+                (d.unit || "") +
+                  " · HR-" +
+                  d.after_data.folio +
+                  " · " +
+                  d.after_data.title +
+                  " · " +
+                  (d.action === "calidad_autorizada"
+                    ? "Autorizó "
+                    : "Devolvió ") +
+                  d.actor_name +
+                  " · " +
+                  purchaseStamp(d.created_at) +
+                  (d.after_data.notes ? " · " + d.after_data.notes : ""),
+              ),
+            )
+            .join(""),
+        )
+      : "";
+  }
+  async function qualityAction(action, b) {
+    const t = reviewRows().find((t) => t.id === b.dataset.id);
+    if (!t) return;
+    if (action === "qc-photo") {
+      if (!S.qualityDesk && S.boot.user.role !== "admin") {
+        await preview(b.dataset.file);
+        return;
+      }
+      const blob = await api("/quality/" + t.id + "/photo/" + b.dataset.file, {
+        binary: true,
+      });
+      closeDialog.url = URL.createObjectURL(blob);
+      dialog(
+        "Evidencia · HR-" + esc(t.folio),
+        '<img src="' +
+          closeDialog.url +
+          '" class="preview-img" alt="Evidencia de la actividad">',
+      );
+      return;
+    }
+    const approve = action === "qc-approve";
+    plantForm(
+      approve ? "Autorizar actividad" : "Devolver a producción",
+      line("HR-" + t.folio + " · " + t.title) +
+        (approve
+          ? line(
+              "La autorización aprueba las inspecciones pendientes de esta hoja y libera la actividad. Los requisitos de calidad deben estar resueltos.",
+            )
+          : "") +
+        field(
+          "notes",
+          approve ? "Observaciones (opcional)" : "Corrección solicitada",
+          "",
+          { type: "textarea", full: true, required: !approve },
+        ),
+      (fd) =>
+        api("/quality/" + t.id + "/decision", {
+          method: "POST",
+          body: {
+            result: approve ? "aprobado" : "rechazado",
+            version: t.version,
+            checks: Object.fromEntries(
+              (t.checks || []).map((c) => [c.id, c.version]),
+            ),
+            notes: fd.get("notes"),
+          },
+        }),
+      approve ? "Autorizar y liberar" : "Devolver actividad",
+    );
+  }
+
   function generic(kind) {
     const meta = {
       inspection: [
@@ -990,8 +1229,16 @@
         btn("Reporte PDF", "pdf") +
           btn(meta[2], "new", `data-kind="${kind}"`, "primary"),
       ) +
+      (kind === "inspection"
+        ? reviewPanel() +
+          decisionHistory(
+            (S.bundle.history || []).filter((h) =>
+              ["calidad_autorizada", "calidad_devuelta"].includes(h.action),
+            ),
+          )
+        : "") +
       (!S.boot.canValidate && kind === "inspection"
-        ? '<div class="notice">Ingeniería registra inspecciones y evidencias. Administración/calidad emite el dictamen y libera las actividades.</div>'
+        ? '<div class="notice">Ingeniería registra inspecciones y evidencias. Supervisor de AUTECO o Admin emite el dictamen y libera las actividades.</div>'
         : "") +
       content
     );
@@ -1959,6 +2206,23 @@
     checkingShift = false;
   async function syncShift() {
     if (
+      S.boot &&
+      S.view === "inspection" &&
+      !checkingShift &&
+      !S.busy &&
+      !document.hidden &&
+      !$("#editor")?.open
+    ) {
+      checkingShift = true;
+      try {
+        await load();
+      } catch {
+      } finally {
+        checkingShift = false;
+      }
+      return;
+    }
+    if (
       !S.boot ||
       !isTechnician() ||
       checkingShift ||
@@ -2162,7 +2426,14 @@
           20,
         );
         const k = Math.min(180 / image.width, 202 / image.height);
-        doc.addImage(buffer, image.fileType, 16, 44, image.width * k, image.height * k);
+        doc.addImage(
+          buffer,
+          image.fileType,
+          16,
+          44,
+          image.width * k,
+          image.height * k,
+        );
       }
     }
     for (let i = 1; i <= doc.getNumberOfPages(); i++) {
@@ -2348,6 +2619,14 @@
         "</div>";
     const basics =
       suggestions +
+      field("processOrder", "Orden en el proceso", d.processOrder || "", {
+        type: "number",
+        min: 1,
+        max: 99999,
+      }) +
+      field("station", "Estación de trabajo", d.station || "", {
+        hint: "Si la dejas vacía se usa la etapa.",
+      }) +
       field("title", "Actividad", d.title, { required: true, full: true }) +
       field("stage", "Etapa", d.stage || stages()[0]?.id, {
         items: stages().map((s) => [s.id, s.name]),
@@ -2976,6 +3255,8 @@
         "Hoja de ruta HR-" + t.folio,
         ["Campo", "Detalle"],
         [
+          ["Orden", String(t.data.processOrder || "Sin orden asignado")],
+          ["Estación", t.data.station || stageName(t.data.stage)],
           ["Actividad", t.data.title],
           ["Etapa", stageName(t.data.stage)],
           [
@@ -3011,7 +3292,11 @@
         "Actividades",
         ["Folio / Actividad", "Responsable", "Inicio / Fin", "Estado"],
         ts.map((t) => [
-          "HR-" + t.folio + " / " + t.data.title,
+          (t.data.processOrder ? "Paso " + t.data.processOrder + " · " : "") +
+            "HR-" +
+            t.folio +
+            " / " +
+            t.data.title,
           find(t.data.personId)?.data.title || t.data.owner || "",
           (t.data.start || "") + "\n" + (t.data.end || ""),
           labels[t.data.status],
@@ -3102,6 +3387,27 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a.startsWith("qc-")) {
+        await qualityAction(a, b);
+        return;
+      }
+      if (a === "task-remove") {
+        const r = find(b.dataset.id);
+        plantForm(
+          "Eliminar actividad de la hoja de ruta",
+          line("HR-" + r.folio + " · " + r.data.title) +
+            line(
+              "Se retirará de la ruta y del tablero. El historial conservará quién la eliminó.",
+            ),
+          () =>
+            api("/records/" + r.id, {
+              method: "DELETE",
+              body: { version: r.version },
+            }),
+          "Confirmar eliminación",
+        );
+        return;
+      }
       if (a.startsWith("plant-")) {
         await plantAction(a.slice(6), b);
         return;
@@ -3125,9 +3431,12 @@
         releaseModel();
         S.view = b.dataset.view;
         S.search = "";
+        S.techFilter = "";
+        S.stationFilter = "";
         S.stage = "";
         S.status = "";
-        render();
+        if (S.view === "inspection") await load();
+        else render();
         window.scrollTo(0, 0);
       } else if (a === "menu") $("#sidebar").classList.toggle("open");
       else if (a === "close") closeDialog();
@@ -3198,6 +3507,14 @@
       if (e.target.id === "projectSelect") {
         S.modelId = "";
         await load(e.target.value);
+      }
+      if (
+        e.target.id === "technicianFilter" ||
+        e.target.id === "stationFilter"
+      ) {
+        S[e.target.id === "technicianFilter" ? "techFilter" : "stationFilter"] =
+          e.target.value;
+        render();
       }
       if (e.target.id === "stageFilter") {
         S.stage = e.target.value;

@@ -64,6 +64,8 @@ const FIELDS = {
     "technicianId",
     "blockOwner",
     "weekCommitments",
+    "station",
+    "processOrder",
   ],
   material: [
     "title",
@@ -228,7 +230,17 @@ function clean(kind, raw, old = {}) {
   };
   const out = { ...defaults[kind], ...d };
   for (const key of Object.keys(out)) {
-    if (["dependencies", "evidence", "files"].includes(key))
+    if (key === "processOrder") {
+      if (out[key] === "" || out[key] == null) delete out[key];
+      else {
+        out[key] = number(out[key], 1, 99999);
+        assert(
+          Number.isInteger(out[key]),
+          "El orden debe ser un número entero.",
+        );
+      }
+    } else if (key === "station") out[key] = text(out[key], 120);
+    else if (["dependencies", "evidence", "files"].includes(key))
       out[key] = ids(out[key]);
     else if (["qualityRequired", "critical", "kit"].includes(key))
       assert(typeof out[key] === "boolean", "Valor lógico inválido.");
@@ -374,6 +386,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT NULL DEFAULT 'auteco' CHECK(company='auteco'), data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
 CREATE TABLE IF NOT EXISTS auteco_records(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),kind TEXT NOT NULL CHECK(kind IN ('task','material','person','inspection','change','log','document')),folio BIGSERIAL UNIQUE,data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS retired_at TIMESTAMPTZ;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_by TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_name TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
@@ -400,7 +413,13 @@ function register(app, { pool, authRequired }) {
       .then(() => fn(req, res))
       .catch(next);
   router.use(authRequired, (req, res, next) =>
-    canAccess(req.user)
+    canAccess(req.user) ||
+    (req.user.role === "supervisor" &&
+      company(req.user.empresa) === "auteco" &&
+      ((req.method === "GET" &&
+        /^\/quality(?:\/[^/]+\/photo\/[^/]+)?\/?$/.test(req.path)) ||
+        (req.method === "POST" &&
+          /^\/quality\/[^/]+\/decision\/?$/.test(req.path))))
       ? next()
       : res.status(403).json({ error: "Acceso reservado a AUTECO." }),
   );
@@ -424,7 +443,7 @@ function register(app, { pool, authRequired }) {
   const getRecords = async (db, id) =>
     (
       await db.query(
-        "SELECT * FROM auteco_records WHERE project_id=$1 ORDER BY folio",
+        "SELECT * FROM auteco_records WHERE project_id=$1 AND retired_at IS NULL ORDER BY folio",
         [id],
       )
     ).rows;
@@ -591,8 +610,9 @@ function register(app, { pool, authRequired }) {
           409,
         );
         assert(
-          user.role === "admin",
-          "Solo administración/calidad puede liberar actividades.",
+          user.role === "admin" ||
+            (user.role === "supervisor" && company(user.empresa) === "auteco"),
+          "Se requiere autorización de Calidad.",
           403,
         );
         assert(
@@ -1065,7 +1085,8 @@ function register(app, { pool, authRequired }) {
               req.params.id,
             ])
           ).rows[0];
-      if (!isNew) assert(current, "Registro no encontrado.", 404);
+      if (!isNew)
+        assert(current && !current.retired_at, "Registro no encontrado.", 404);
       if (restricted(req))
         assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
       const p = await getProject(
@@ -1080,6 +1101,7 @@ function register(app, { pool, authRequired }) {
       );
       const records = await getRecords(db, p.id);
       const old = current ? records.find((r) => r.id === current.id) : null;
+      if (!isNew) assert(old, "La actividad fue retirada.", 409);
       if (old)
         assert(
           req.body.version === old.version,
@@ -1491,6 +1513,244 @@ function register(app, { pool, authRequired }) {
       res.send(Buffer.from(f.bytes));
     }),
   );
+  const qualityReviewer = (user) =>
+    user.role === "admin" ||
+    (user.role === "supervisor" && company(user.empresa) === "auteco");
+  router.get(
+    "/quality",
+    wrap(async (req, res) => {
+      assert(qualityReviewer(req.user), "Acceso reservado a Calidad.", 403);
+      const queue = (
+        await pool.query(`SELECT t.id,t.folio,t.version,t.project_id,t.data->>'title' AS title,
+      COALESCE(NULLIF(t.data->>'station',''),(SELECT s->>'name' FROM jsonb_array_elements(p.data->'stages') s WHERE s->>'id'=t.data->>'stage' LIMIT 1)) AS station,
+      p.data->>'unit' AS unit,COALESCE(u.nombre,t.data->>'owner','') AS technician,t.data->>'instructions' AS instructions,
+      t.data->'evidence' AS evidence,
+      (SELECT COALESCE(jsonb_agg(c.data || jsonb_build_object('id',c.id,'version',c.version) ORDER BY c.folio),'[]'::jsonb) FROM auteco_records c WHERE c.kind='inspection' AND c.project_id=t.project_id AND c.data->>'taskId'=t.id) AS checks,submitted.actor_name AS sender,COALESCE(submitted.created_at,t.updated_at) AS sent_at
+      FROM auteco_records t JOIN auteco_projects p ON p.id=t.project_id LEFT JOIN users u ON u.id=t.data->>'technicianId'
+      LEFT JOIN LATERAL (SELECT actor_name,created_at FROM auteco_audit a WHERE a.record_id=t.id AND a.after_data->>'status'='inspeccion' AND a.before_data->>'status' IS DISTINCT FROM 'inspeccion' ORDER BY a.id DESC LIMIT 1) submitted ON true
+      WHERE t.kind='task' AND t.retired_at IS NULL AND t.data->>'status'='inspeccion' AND p.company='auteco' AND p.data->>'status' NOT IN ('liberado','archivado') ORDER BY sent_at,t.folio`)
+      ).rows;
+      const decisions = (
+        await pool.query(
+          `SELECT a.action,a.actor_name,a.created_at,jsonb_build_object('folio',a.after_data->'folio','title',a.after_data->'title','notes',a.after_data->'notes') AS after_data,p.data->>'unit' AS unit FROM auteco_audit a JOIN auteco_projects p ON p.id=a.project_id WHERE p.company='auteco' AND a.action IN ('calidad_autorizada','calidad_devuelta') ORDER BY a.id DESC LIMIT 50`,
+        )
+      ).rows;
+      res.json({
+        user: { role: req.user.role, nombre: req.user.nombre },
+        queue,
+        decisions,
+      });
+    }),
+  );
+  router.get(
+    "/quality/:id/photo/:file",
+    wrap(async (req, res) => {
+      assert(qualityReviewer(req.user), "Acceso reservado a Calidad.", 403);
+      const f = (
+        await pool.query(
+          `SELECT f.mime,f.bytes FROM auteco_files f JOIN auteco_records t ON t.project_id=f.project_id JOIN auteco_projects p ON p.id=t.project_id WHERE t.id=$1 AND f.id=$2 AND f.kind='evidence' AND t.kind='task' AND t.data->>'status'='inspeccion' AND t.retired_at IS NULL AND (t.data->'evidence') ? f.id AND p.company='auteco'`,
+          [req.params.id, req.params.file],
+        )
+      ).rows[0];
+      assert(f, "Foto no disponible.", 404);
+      res
+        .type(f.mime)
+        .set("X-Content-Type-Options", "nosniff")
+        .send(Buffer.from(f.bytes));
+    }),
+  );
+  router.post(
+    "/quality/:id/decision",
+    wrap(async (req, res) => {
+      assert(
+        qualityReviewer(req.user),
+        "Solo Supervisor de AUTECO o Admin puede autorizar.",
+        403,
+      );
+      const body = req.body,
+        result = choice(body.result, ["aprobado", "rechazado"]),
+        notes = text(body.notes || "", 2400);
+      assert(
+        result === "aprobado" || notes,
+        "Describe la corrección necesaria.",
+      );
+      res.json(
+        await transaction(async (db) => {
+          const entry = (
+            await db.query(
+              "SELECT project_id FROM auteco_records WHERE id=$1 AND kind='task'",
+              [req.params.id],
+            )
+          ).rows[0];
+          assert(entry, "Actividad no encontrada.", 404);
+          const p = await getProject(db, entry.project_id, true),
+            rows = await getRecords(db, p.id),
+            t = rows.find((r) => r.id === req.params.id);
+          assert(
+            t &&
+              t.version === body.version &&
+              t.data.status === "inspeccion" &&
+              !["liberado", "archivado"].includes(p.data.status),
+            "La actividad cambió o ya fue dictaminada. Actualiza la bandeja.",
+            409,
+          );
+          const next = {
+            ...t.data,
+            status: result === "aprobado" ? "liberado" : "bloqueado",
+            blockReason: result === "rechazado" ? "Calidad: " + notes : "",
+            blockOwner: result === "rechazado" ? "Producción" : "",
+          };
+          if (result === "aprobado") {
+            const checks = rows.filter(
+              (x) => x.kind === "inspection" && x.data.taskId === t.id,
+            );
+            const versions = body.checks || {};
+            assert(
+              checks.length === Object.keys(versions).length &&
+                checks.every((c) => versions[c.id] === c.version),
+              "Se modificaron las inspecciones de la hoja. Actualiza antes de autorizar.",
+              409,
+            );
+            assert(
+              !checks.some((x) => x.data.result === "rechazado"),
+              "Resuelve la inspección rechazada antes de liberar esta hoja.",
+              409,
+            );
+            for (const c of checks.filter(
+              (x) => x.data.result === "pendiente",
+            )) {
+              const d = { ...c.data, result: "aprobado" };
+              await db.query(
+                "UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1",
+                [c.id, JSON.stringify(d)],
+              );
+              await audit(
+                db,
+                req,
+                p.id,
+                c.id,
+                "inspeccion_autorizada",
+                c.data,
+                d,
+              );
+              c.data = d;
+            }
+            const d = clean("inspection", {
+              title: "Liberación · HR-" + t.folio,
+              taskId: t.id,
+              result: "aprobado",
+              notes,
+            });
+            const c = (
+              await db.query(
+                "INSERT INTO auteco_records(id,project_id,kind,data,created_by) VALUES($1,$2,'inspection',$3,$4) RETURNING *",
+                [randomUUID(), p.id, JSON.stringify(d), req.user.id],
+              )
+            ).rows[0];
+            rows.push(c);
+            await validateRecord(
+              db,
+              p,
+              rows,
+              "task",
+              next,
+              t.id,
+              req.user,
+              t.data,
+            );
+          }
+          await db.query(
+            "UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1",
+            [t.id, JSON.stringify(next)],
+          );
+          await audit(
+            db,
+            req,
+            p.id,
+            t.id,
+            result === "aprobado" ? "calidad_autorizada" : "calidad_devuelta",
+            t.data,
+            { ...next, notes, folio: t.folio },
+          );
+          return { status: next.status };
+        }),
+      );
+    }),
+  );
+  router.delete(
+    "/records/:id",
+    wrap(async (req, res) => {
+      assert(
+        ["admin", "produccion", "ingenieria"].includes(req.user.role),
+        "Eliminación reservada a Producción o Admin.",
+        403,
+      );
+      res.json(
+        await transaction(async (db) => {
+          const row = (
+            await db.query(
+              "SELECT project_id FROM auteco_records WHERE id=$1 AND kind='task'",
+              [req.params.id],
+            )
+          ).rows[0];
+          assert(row, "Actividad no encontrada.", 404);
+          const p = await getProject(db, row.project_id, true),
+            rows = await getRecords(db, p.id),
+            t = rows.find((r) => r.id === req.params.id);
+          assert(
+            t && t.version === req.body.version,
+            "La hoja cambió o ya fue retirada.",
+            409,
+          );
+          assert(
+            !["liberado", "archivado"].includes(p.data.status) &&
+              !["liberado", "inspeccion"].includes(t.data.status),
+            "Reabre la unidad o devuelve la actividad de Calidad antes de retirarla.",
+            409,
+          );
+          assert(
+            !rows.some(
+              (r) =>
+                r.kind === "task" &&
+                (r.data.dependencies?.includes(t.id) ||
+                  r.data.parentId === t.id),
+            ),
+            "Desvincula primero sus actividades dependientes o subtareas.",
+            409,
+          );
+          assert(
+            !rows.some(
+              (r) =>
+                r.data.taskId === t.id &&
+                ((r.kind === "material" &&
+                  !["entregado", "cancelado"].includes(r.data.status)) ||
+                  (r.kind === "inspection" && r.data.result !== "aprobado") ||
+                  (r.kind === "change" &&
+                    !["implementado", "rechazado"].includes(r.data.status))),
+            ),
+            "Cierra o reasigna los materiales, inspecciones o cambios pendientes de esta actividad.",
+            409,
+          );
+          assert(
+            !(await plant.outstanding(db, p.id, t.id)),
+            "Resuelve las pruebas y revisiones pendientes antes de retirarla.",
+            409,
+          );
+          const d = { ...t.data, status: "cancelado", technicianId: "" };
+          await db.query(
+            "UPDATE auteco_records SET data=$2,retired_at=now(),updated_at=now(),version=version+1 WHERE id=$1",
+            [t.id, JSON.stringify(d)],
+          );
+          await audit(db, req, p.id, t.id, "actividad_eliminada", t.data, {
+            folio: t.folio,
+            title: t.data.title,
+          });
+          return { ok: true };
+        }),
+      );
+    }),
+  );
+
   plant.registerPlant(router, {
     pool,
     wrap,

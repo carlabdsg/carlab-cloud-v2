@@ -29,6 +29,7 @@ function buildPlan({ project, rows, shifts, outside, start, promises }) {
       (a, b) =>
         Number(b.data.status === "en_proceso") -
           Number(a.data.status === "en_proceso") ||
+        (a.data.processOrder ?? Infinity) - (b.data.processOrder ?? Infinity) ||
         priority[a.data.priority] - priority[b.data.priority] ||
         (a.data.end || "9999").localeCompare(b.data.end || "9999") ||
         Number(a.folio) - Number(b.folio),

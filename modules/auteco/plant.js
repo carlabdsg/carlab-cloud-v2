@@ -68,7 +68,7 @@ function registerPlant(router, h) {
   const taskAccess = async (db, req, p, id) => {
     const t = await one(
       db,
-      "SELECT * FROM auteco_records WHERE project_id=$1 AND kind='task' AND id=$2",
+      "SELECT * FROM auteco_records WHERE project_id=$1 AND kind='task' AND retired_at IS NULL AND id=$2",
       [p.id, id],
     );
     assert(
@@ -527,6 +527,8 @@ function registerPlant(router, h) {
           data: {
             title: d.title,
             stage: d.stage,
+            ...(d.station ? { station: d.station } : {}),
+            ...(d.processOrder ? { processOrder: d.processOrder } : {}),
             hours: d.hours,
             weight: d.weight,
             priority: d.priority,
