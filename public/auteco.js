@@ -1,0 +1,1517 @@
+/* AUTECO Production System · CARLAB CLOUD · no external frontend dependencies */
+(() => {
+  "use strict";
+  const $ = (s) => document.querySelector(s),
+    esc = (v) =>
+      String(v ?? "").replace(
+        /[&<>"']/g,
+        (c) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[c],
+      );
+  const today = () =>
+    new Intl.DateTimeFormat("en-CA", { timeZone: "America/Mazatlan" }).format(
+      new Date(),
+    );
+  const S = {
+    boot: null,
+    bundle: null,
+    projectId: "",
+    view: "overview",
+    search: "",
+    stage: "",
+    status: "",
+    period: "week",
+    date: today(),
+    busy: false,
+    drag: null,
+    modelId: "",
+    modelUrl: "",
+    loadId: 0,
+  };
+  const labels = {
+    pendiente: "Pendiente",
+    programado: "Programado",
+    en_proceso: "En proceso",
+    bloqueado: "Bloqueado",
+    inspeccion: "Inspección",
+    liberado: "Liberado",
+    cancelado: "Cancelado",
+    solicitado: "Solicitado",
+    autorizado: "Autorizado",
+    en_adquisicion: "En adquisición",
+    parcial: "Recepción parcial",
+    entregado: "Entregado",
+    activo: "Activo",
+    pausado: "Pausado",
+    archivado: "Archivado",
+    inactivo: "Inactivo",
+    aprobado: "Aprobado",
+    rechazado: "Rechazado",
+    propuesto: "Propuesto",
+    en_desarrollo: "En desarrollo",
+    en_pruebas: "En pruebas",
+    implementado: "Implementado",
+    normal: "Normal",
+    alta: "Alta",
+    urgente: "Urgente",
+  };
+  const NAV = [
+    ["overview", "◈", "Centro de mando"],
+    ["projects", "▣", "Autobuses"],
+    ["tasks", "☷", "Hojas de ruta"],
+    ["planning", "▦", "Planificación"],
+    ["board", "▤", "Producción"],
+    ["material", "◇", "Materiales y equipos"],
+    ["person", "♙", "Personal"],
+    ["inspection", "✓", "Control de calidad"],
+    ["change", "↗", "Cambios de ingeniería"],
+    ["model", "⬡", "Simulador 3D"],
+    ["document", "▧", "Banco técnico"],
+    ["log", "≡", "Bitácora"],
+    ["history", "↺", "Trazabilidad"],
+    ["settings", "⚙", "Configuración"],
+  ];
+  const records = (kind) =>
+      (S.bundle?.records || []).filter((r) => r.kind === kind),
+    data = () => S.bundle?.project.data || {},
+    stages = () => data().stages || S.boot?.stages || [],
+    find = (id) => S.bundle?.records.find((r) => r.id === id),
+    stageName = (id) => stages().find((s) => s.id === id)?.name || "Sin etapa";
+  const status = (v) =>
+      `<span class="pill ${esc(v)}">${esc(labels[v] || v)}</span>`,
+    fmt = (v) =>
+      v
+        ? new Date(v + "T12:00:00").toLocaleDateString("es-MX", {
+            day: "2-digit",
+            month: "short",
+          })
+        : "Sin fecha",
+    stamp = (v) =>
+      new Date(v).toLocaleString("es-MX", {
+        timeZone: "America/Mazatlan",
+        dateStyle: "short",
+        timeStyle: "short",
+      });
+  const btn = (label, action, extra = "", cls = "") =>
+    `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
+  const opt = (value, label, selected) =>
+    `<option value="${esc(value)}" ${String(value) === String(selected) ? "selected" : ""}>${esc(label)}</option>`;
+  const options = (items, selected) =>
+    items
+      .map((x) =>
+        Array.isArray(x)
+          ? opt(x[0], x[1], selected)
+          : opt(x, labels[x] || x, selected),
+      )
+      .join("");
+  const noData = (title, detail, action = "") =>
+    `<div class="empty"><h2>${title}</h2><p>${detail}</p>${action}</div>`;
+  function notify(msg, bad = false) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.className = "visible" + (bad ? " error" : "");
+    clearTimeout(notify.timer);
+    notify.timer = setTimeout(() => (el.className = ""), 6500);
+  }
+  async function api(path, { method = "GET", body, binary = false } = {}) {
+    const token = localStorage.getItem("carlabToken");
+    if (!token) {
+      location.replace("/?access=account");
+      throw Error("Inicia sesión.");
+    }
+    const r = await fetch("/api/auteco" + path, {
+      method,
+      headers: {
+        Authorization: "Bearer " + token,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    if (r.status === 401) {
+      localStorage.removeItem("carlabToken");
+      location.replace("/?access=account");
+      throw Error("Sesión vencida.");
+    }
+    if (!r.ok) {
+      const e = await r
+        .json()
+        .catch(() => ({
+          error: "El servidor no respondió. Intenta de nuevo.",
+        }));
+      throw Error(e.error || "No se pudo completar.");
+    }
+    return binary ? r.blob() : r.json();
+  }
+  function releaseModel() {
+    if (S.modelUrl) URL.revokeObjectURL(S.modelUrl);
+    S.modelUrl = "";
+  }
+  async function load(projectId = S.projectId) {
+    const ticket = ++S.loadId;
+    $("#app")?.setAttribute("aria-busy", "true");
+    try {
+      const boot = await api("/bootstrap");
+      if (ticket !== S.loadId) return;
+      const selected =
+        boot.projects.find((p) => p.id === projectId)?.id ||
+        boot.projects.find((p) => p.data.status === "activo")?.id ||
+        boot.projects[0]?.id ||
+        "";
+      const bundle = selected ? await api("/projects/" + selected) : null;
+      if (ticket !== S.loadId) return;
+      S.boot = boot;
+      S.projectId = selected;
+      S.bundle = bundle;
+      releaseModel();
+      render();
+    } finally {
+      if (ticket === S.loadId) $("#app")?.setAttribute("aria-busy", "false");
+    }
+  }
+  function shell() {
+    const u = S.boot.user;
+    return `<div class="layout"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">OPERACIÓN</div>${NAV.map(([v, i, n], idx) => `${idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`).join("")}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : "Ingeniería · auteco"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+  }
+  function render() {
+    const oldTop = window.scrollY;
+    $("#app").innerHTML = shell();
+    if (S.view === "model" && S.bundle)
+      showModel(S.modelId || data().activeModelId).catch((e) =>
+        notify(e.message, true),
+      );
+    window.scrollTo(0, oldTop);
+  }
+  function heading(title, subtitle, actions = "") {
+    return `<div class="heading"><div><div class="kicker">${S.view === "projects" ? "LÍNEA DE PRODUCCIÓN" : esc(data().unit || "AUTECO") + " / FABRICACIÓN"}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="actions">${actions}</div></div>`;
+  }
+  function filteredTasks() {
+    const q = S.search.toLowerCase();
+    return records("task").filter(
+      (r) =>
+        (!S.stage || r.data.stage === S.stage) &&
+        (!S.status
+          ? r.data.status !== "cancelado"
+          : r.data.status === S.status) &&
+        (!q ||
+          [r.data.title, r.data.owner, r.folio, r.data.instructions]
+            .join(" ")
+            .toLowerCase()
+            .includes(q)),
+    );
+  }
+  function taskToolbar() {
+    return `<div class="toolbar"><input type="search" id="taskSearch" placeholder="Buscar actividad, responsable o folio…" value="${esc(S.search)}" aria-label="Buscar actividad"><select id="stageFilter" aria-label="Filtrar etapa">${opt("", "Todas las etapas", S.stage)}${options(
+      stages().map((s) => [s.id, s.name]),
+      S.stage,
+    )}</select><select id="statusFilter" aria-label="Filtrar estado">${opt("", "Estados activos", S.status)}${options(S.boot.states, S.status)}</select></div>`;
+  }
+  function taskTable(tasks) {
+    return tasks.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Hoja de ruta / actividad</th><th>Etapa</th><th>Responsable</th><th>Programa</th><th>Estado</th><th></th></tr></thead><tbody>${tasks.map((r) => `<tr><td class="title-cell"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><br>${esc(r.data.title)}<div class="muted">${r.data.parentId ? "Subactividad · " : ""}${r.data.hours} h · Peso ${r.data.weight}${r.data.dependencies.length ? " · " + r.data.dependencies.length + " previas" : ""}</div></td><td>${esc(stageName(r.data.stage))}</td><td>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}</td><td class="nowrap ${r.data.end < today() && r.data.status !== "liberado" ? "date-late" : ""}">${fmt(r.data.start)} → ${fmt(r.data.end)}</td><td>${status(r.data.status)}<div class="muted">${esc(r.data.blockReason || "")}</div></td><td>${btn("Abrir", "edit", `data-id="${r.id}"`, "small")}</td></tr>`).join("")}</tbody></table></div>`
+      : noData(
+          "Sin actividades en esta vista",
+          "Crea una hoja de ruta o ajusta los filtros.",
+          btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
+        );
+  }
+  function overview() {
+    const m = S.bundle.metrics,
+      tasks = records("task"),
+      urgent = tasks
+        .filter(
+          (r) =>
+            r.data.status === "bloqueado" ||
+            (r.data.end &&
+              r.data.end < today() &&
+              !["liberado", "cancelado"].includes(r.data.status)),
+        )
+        .slice(0, 6);
+    const active = S.boot.projects.filter(
+      (p) => p.data.status === "activo",
+    ).length;
+    return (
+      heading(
+        "Cada etapa, bajo control.",
+        "Producción, materiales y calidad del autobús seleccionado.",
+        btn("Reporte PDF", "pdf") +
+          btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
+      ) +
+      `<div class="welcome"><div><div class="kicker">${esc(data().unit)} · ${esc(data().model || "PROYECTO DE FABRICACIÓN")}</div><h2>${esc(data().title)}</h2><p>Responsable: ${esc(data().manager || "Por asignar")} · Entrega objetivo: ${fmt(data().target)}</p></div><div><strong>${m.validated}%</strong><small>AVANCE VALIDADO</small></div></div><div class="cards">${[
+        [active, "Autobuses activos", "En toda la línea", ""],
+        [m.executed + "%", "Avance ejecutado", "Inspección + liberado", "rose"],
+        [
+          m.overdue,
+          "Actividades atrasadas",
+          "Respecto a su fecha final",
+          m.overdue ? "red" : "",
+        ],
+        [
+          m.pendingMaterials,
+          "Solicitudes abiertas",
+          "Materiales, herramientas y equipos",
+          "",
+        ],
+      ]
+        .map(
+          ([v, l, d, c]) =>
+            `<div class="card metric"><small>${l}</small><strong class="${c}">${v}</strong><em>${d}</em></div>`,
+        )
+        .join(
+          "",
+        )}</div><div class="grid2"><section class="panel"><div class="panel-head"><h2>Avance por etapa</h2><small>Ponderación total: 100%</small></div>${m.stages.map((s) => `<div class="stage"><div class="stage-top"><span><span class="stage-num">${esc(s.id)}</span>${esc(s.name)}</span><strong>${Math.round(s.validated)}%</strong></div><div class="progress"><i style="width:${s.validated}%"></i></div></div>`).join("")}<div class="health-strip"><span>Actividades: ${m.tasks}</span><span>Bloqueadas: ${m.blocked}</span><span>Calidad pendiente: ${m.quality}</span></div></section><div><section class="panel"><div class="panel-head"><h2>Requieren atención</h2>${status(m.blocked ? "bloqueado" : "activo")}</div>${urgent.length ? urgent.map((r) => `<div class="row-item"><span class="dot"></span><div class="body"><h3>${esc(r.data.title)}</h3><p>${esc(r.data.blockReason || "Fecha objetivo vencida")}<br>${esc(r.data.owner || "Sin responsable")} · ${fmt(r.data.end)}</p></div>${btn("Ver", "edit", `data-id="${r.id}"`, "small")}</div>`).join("") : '<p class="muted">No hay bloqueos ni actividades vencidas.</p>'}</section><section class="panel spaced"><div class="panel-head"><h2>Últimos movimientos</h2></div>${
+        S.bundle.history
+          .slice(0, 5)
+          .map(
+            (r) =>
+              `<div class="row-item"><span class="dot"></span><div class="body"><h3>${esc(r.actor_name)}</h3><p>${esc(r.action.replaceAll("_", " "))}<br>${stamp(r.created_at)}</p></div></div>`,
+          )
+          .join("") ||
+        '<p class="muted">El historial se construye con cada registro.</p>'
+      }</section></div></div>`
+    );
+  }
+  function projects() {
+    return (
+      heading(
+        "Autobuses en fabricación",
+        "Un expediente independiente para cada unidad.",
+        btn("+ Nuevo autobús", "project-new", "", "primary"),
+      ) +
+      (S.boot.projects.length
+        ? `<div class="grid3">${S.boot.projects.map((p) => `<article class="card unit-card"><div class="unit-title"><div><small>${esc(p.data.unit)}</small><h2>${esc(p.data.title)}</h2></div>${status(p.data.status)}</div><div class="unit-meta"><div><small>MODELO</small>${esc(p.data.model || "Por definir")}</div><div><small>RESPONSABLE</small>${esc(p.data.manager || "Por asignar")}</div><div><small>FECHA OBJETIVO</small>${fmt(p.data.target)}</div><div><small>ACTIVIDADES</small>${p.metrics.tasks}</div></div><div><div class="stage-top"><span>Avance validado</span><strong>${p.metrics.validated}%</strong></div><div class="progress"><i style="width:${p.metrics.validated}%"></i></div></div><div class="unit-bottom"><small>${p.metrics.blocked} bloqueadas · ${p.metrics.overdue} atrasadas</small>${btn("Abrir unidad →", "select-project", `data-id="${p.id}"`, "small")}</div></article>`).join("")}</div>`
+        : noData(
+            "El primer autobús empieza aquí",
+            "Crea su expediente y configura actividades, responsables y fechas.",
+            btn("+ Crear autobús", "project-new", "", "primary"),
+          ))
+    );
+  }
+  function planning() {
+    const base = new Date(S.date + "T12:00:00");
+    let start = new Date(base),
+      days = 1;
+    if (S.period === "week") {
+      start.setDate(base.getDate() - ((base.getDay() + 6) % 7));
+      days = 7;
+    }
+    if (S.period === "month") {
+      start = new Date(base.getFullYear(), base.getMonth(), 1, 12);
+      start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+      days = 42;
+    }
+    const local = (d) =>
+      [
+        d.getFullYear(),
+        String(d.getMonth() + 1).padStart(2, "0"),
+        String(d.getDate()).padStart(2, "0"),
+      ].join("-");
+    const tasks = filteredTasks();
+    const list = Array.from({ length: days }, (_, i) => {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      return { date: local(d), d };
+    });
+    const bar = `<div class="toolbar"><div class="view-switch">${[
+      ["day", "Día"],
+      ["week", "Semana"],
+      ["month", "Mes"],
+    ]
+      .map(([v, l]) =>
+        btn(l, "period", `data-period="${v}"`, S.period === v ? "active" : ""),
+      )
+      .join(
+        "",
+      )}</div>${btn("←", "date-step", 'data-step="-1" aria-label="Periodo anterior"')}<input type="date" id="planDate" value="${S.date}" aria-label="Fecha de planificación">${btn("→", "date-step", 'data-step="1" aria-label="Periodo siguiente"')}${btn("Hoy", "today")}</div>`;
+    let calendar =
+      S.period === "day"
+        ? taskTable(
+            tasks.filter(
+              (r) =>
+                (r.data.start || r.data.end) <= S.date &&
+                (r.data.end || r.data.start) >= S.date,
+            ),
+          )
+        : `<div class="calendar">${list
+            .map(
+              ({ date, d }) =>
+                `<section class="day ${date === today() ? "today" : ""} ${d.getMonth() !== base.getMonth() && S.period === "month" ? "other" : ""}"><header><span>${d.toLocaleDateString("es-MX", { weekday: "short" })}</span><strong>${d.getDate()}</strong></header>${tasks
+                  .filter(
+                    (r) =>
+                      (r.data.start || r.data.end) <= date &&
+                      (r.data.end || r.data.start) >= date,
+                  )
+                  .map((r) =>
+                    btn(
+                      `${esc(r.data.title)}<br><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}</small>`,
+                      "edit",
+                      `data-id="${r.id}"`,
+                      "cal-task",
+                    ),
+                  )
+                  .join("")}</section>`,
+            )
+            .join("")}</div>`;
+    return (
+      heading(
+        "Planificación conectada",
+        "Una sola actividad, visible en el día, la semana y el mes.",
+        btn("PDF del periodo", "pdf") +
+          btn("+ Actividad", "new", 'data-kind="task"', "primary"),
+      ) +
+      bar +
+      taskToolbar() +
+      calendar +
+      `<div class="notice spaced">${tasks.filter((r) => !r.data.start && !r.data.end).length} actividades sin fecha. Programa sus fechas desde la hoja de ruta para incorporarlas al calendario.</div>`
+    );
+  }
+  function board() {
+    return (
+      heading(
+        "Tablero de producción",
+        "Arrastra una tarjeta para cambiar su estado o usa «Abrir» en cualquier dispositivo.",
+        btn("+ Actividad", "new", 'data-kind="task"', "primary"),
+      ) +
+      taskToolbar() +
+      `<div class="kanban">${S.boot.states
+        .filter((s) => s !== "cancelado")
+        .map((s) => {
+          const rows = filteredTasks().filter((r) => r.data.status === s);
+          return `<section class="lane" data-lane="${s}"><h3>${labels[s]} <span>${rows.length}</span></h3>${rows.map((r) => `<article class="task-card" draggable="true" data-drag="${r.id}"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><h3>${esc(r.data.title)}</h3><p>${esc(stageName(r.data.stage))}</p>${status(r.data.priority)}<p>${esc(r.data.blockReason || "")}</p><footer><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}<br>${fmt(r.data.end)}</small>${btn("Abrir", "edit", `data-id="${r.id}"`)}</footer></article>`).join("")}</section>`;
+        })
+        .join("")}</div>`
+    );
+  }
+  function material() {
+    const list = records("material");
+    return (
+      heading(
+        "Materiales, herramientas y equipos",
+        "Solicitudes vinculadas con el trabajo. Recepción y entrega por cantidades.",
+        btn("Exportar PDF", "pdf") +
+          btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
+      ) +
+      (list.length
+        ? `<div class="table-wrap"><table><thead><tr><th>Solicitud</th><th>Actividad</th><th>Solicitado</th><th>Recibido / Entregado</th><th>Requerido</th><th>Estado</th><th></th></tr></thead><tbody>${list.map((r) => `<tr><td class="title-cell">${esc(r.data.title)}<div class="muted">MAT-${r.folio} · ${esc(r.data.category)} ${r.data.critical ? " · CRÍTICO" : ""}</div></td><td>${esc(find(r.data.taskId)?.data.title || "General de la unidad")}</td><td>${r.data.quantity} ${esc(r.data.unit)}</td><td>${r.data.received} / ${r.data.delivered}</td><td>${fmt(r.data.needed)}</td><td>${status(r.data.status)}</td><td>${btn("Actualizar", "edit", `data-id="${r.id}"`, "small")}</td></tr>`).join("")}</tbody></table></div>`
+        : noData(
+            "Anticipa lo que necesita producción",
+            "Registra materiales y equipos antes de iniciar cada actividad.",
+            btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
+          ))
+    );
+  }
+  function personnel() {
+    const now = new Date(S.date + "T12:00:00"),
+      start = new Date(now);
+    start.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const a = start.toISOString().slice(0, 10),
+      b = end.toISOString().slice(0, 10);
+    return (
+      heading(
+        "Personas y carga de trabajo",
+        `Capacidad de la semana del ${fmt(a)} al ${fmt(b)}. Horas estimadas de actividades que cruzan el periodo.`,
+        btn("+ Integrante", "new", 'data-kind="person"', "primary"),
+      ) +
+      `<div class="toolbar"><label>Semana de referencia <input id="planDate" type="date" value="${S.date}"></label></div>` +
+      (records("person").length
+        ? `<div class="grid3">${records("person")
+            .map((r) => {
+              const tasks = records("task").filter(
+                  (t) =>
+                    t.data.personId === r.id && t.data.status !== "cancelado",
+                ),
+                hours = tasks
+                  .filter(
+                    (t) =>
+                      t.data.start &&
+                      t.data.end &&
+                      t.data.start <= b &&
+                      t.data.end >= a,
+                  )
+                  .reduce((n, t) => n + t.data.hours, 0);
+              return `<div class="card"><div class="panel-head"><h2>${esc(r.data.title)}</h2>${status(r.data.status)}</div><p class="muted">${esc(r.data.area || "Área por definir")}</p><div class="capacity ${hours > r.data.capacity ? "over" : ""}"><div class="stage-top"><span>${hours} h programadas / ${r.data.capacity} h disponibles</span></div><div class="progress"><i style="width:${Math.min(100, (hours / r.data.capacity) * 100)}%"></i></div></div><p class="muted spaced">${tasks.length} actividades asignadas${hours > r.data.capacity ? " · Sobrecarga detectada" : ""}</p>${btn("Editar integrante", "edit", `data-id="${r.id}"`, "small")}</div>`;
+            })
+            .join("")}</div>`
+        : noData(
+            "Asigna responsables reales",
+            "El personal se registra por proyecto; no crea cuentas de acceso.",
+            btn("+ Integrante", "new", 'data-kind="person"', "primary"),
+          ))
+    );
+  }
+  function generic(kind) {
+    const meta = {
+      inspection: [
+        "Control de calidad",
+        "Inspecciones por actividad. Un rechazo bloquea la ejecución hasta corregir el defecto.",
+        "+ Inspección",
+      ],
+      change: [
+        "Cambios de ingeniería",
+        "Documenta el problema, la solución y su validación para conservar el conocimiento.",
+        "+ Cambio",
+      ],
+      log: [
+        "Bitácora de fabricación",
+        "Qué se hizo, quién participó, problemas y siguientes pasos.",
+        "+ Registro",
+      ],
+      document: [
+        "Banco técnico",
+        "Planos, diagramas, procedimientos y documentos con revisión identificada.",
+        "+ Documento",
+      ],
+    }[kind];
+    let rows = records(kind);
+    let content = rows.length
+      ? `<div class="grid3">${rows
+          .slice()
+          .reverse()
+          .map(
+            (r) =>
+              `<article class="card"><div class="panel-head"><span class="unit-number">${kind === "inspection" ? "QC" : kind === "change" ? "ECO" : kind === "log" ? "BIT" : "DOC"}-${r.folio}</span>${r.data.result ? status(r.data.result) : r.data.status ? status(r.data.status) : `<small>${esc(r.data.revision || fmt(r.data.date))}</small>`}</div><h2>${esc(r.data.title)}</h2><p class="muted">${esc(kind === "change" ? r.data.problem : kind === "log" ? r.data.done : r.data.notes)}</p><p class="muted">${esc(find(r.data.taskId)?.data.title || r.data.category || "")}</p><div class="actions">${btn("Abrir", "edit", `data-id="${r.id}"`, "small")}${(r.data.evidence || r.data.files || []).length ? `<small>${(r.data.evidence || r.data.files).length} archivos</small>` : ""}</div></article>`,
+          )
+          .join("")}</div>`
+      : noData(
+          "Sin registros todavía",
+          meta[1],
+          btn(meta[2], "new", `data-kind="${kind}"`, "primary"),
+        );
+    if (kind === "document")
+      content += `<section class="panel spaced"><div class="panel-head"><h2>Archivos del expediente</h2>${btn("Cargar archivo", "upload", 'data-kind="document"', "small")}</div>${
+        S.bundle.files
+          .filter((f) => f.kind !== "model")
+          .map((f) => fileRow(f))
+          .join("") ||
+        '<p class="muted">Las evidencias y los documentos adjuntos aparecerán aquí.</p>'
+      }</section>`;
+    return (
+      heading(
+        meta[0],
+        meta[1],
+        btn("Reporte PDF", "pdf") +
+          btn(meta[2], "new", `data-kind="${kind}"`, "primary"),
+      ) +
+      (!S.boot.canValidate && kind === "inspection"
+        ? '<div class="notice">Ingeniería registra inspecciones y evidencias. Administración/calidad emite el dictamen y libera las actividades.</div>'
+        : "") +
+      content
+    );
+  }
+  function fileRow(f) {
+    return `<div class="row-item file-card"><span class="file-icon">${f.mime.startsWith("image/") ? "FOTO" : "PDF"}</span><div class="body"><h3>${esc(f.label || f.name)}</h3><small>${esc(f.name)} · ${(f.size / 1024).toFixed(0)} KB · ${stamp(f.created_at)}</small></div><div class="actions">${f.mime.startsWith("image/") ? btn("Ver", "preview", `data-id="${f.id}"`, "small") : ""}${btn("Descargar", "download", `data-id="${f.id}"`, "small")}</div></div>`;
+  }
+  function model() {
+    const files = S.bundle.files.filter((f) => f.kind === "model");
+    return (
+      heading(
+        "Ingeniería AUTECO 3D",
+        "Referencia de fabricación por versiones. Publicación manual de IT.",
+        (S.boot.canPublish
+          ? btn("+ Cargar versión", "upload", 'data-kind="model"', "primary")
+          : "") + btn("Pantalla completa", "fullscreen"),
+      ) +
+      `<div class="model-layout"><div class="model-frame" id="modelFrame">${noData("Selecciona una versión 3D", files.length ? "Consulta la versión vigente o revisa una anterior." : "IT puede cargar el HTML del simulador y después publicarlo como versión vigente.")}</div><aside><h3>Versiones del simulador</h3><p class="muted">El modelo no cambia automáticamente con el avance.</p><div class="model-versions">${files.map((f) => `<div class="model-version ${(S.modelId || data().activeModelId) === f.id ? "active" : ""}"><strong>${esc(f.label)}</strong>${data().activeModelId === f.id ? '<span class="pill aprobado">Vigente</span>' : ""}<p>${esc(f.notes || "Sin notas de versión.")}</p><small>${stamp(f.created_at)}</small><div class="actions spaced">${btn("Visualizar", "model-view", `data-id="${f.id}"`, "small")}${S.boot.canPublish && data().activeModelId !== f.id ? btn("Publicar", "model-publish", `data-id="${f.id}"`, "small") : ""}</div></div>`).join("") || "<small>No hay versiones cargadas.</small>"}</div></aside></div>`
+    );
+  }
+  function history() {
+    return (
+      heading(
+        "Historial de fabricación",
+        "Últimos 100 movimientos. Cada cambio conserva responsable, fecha y valores anteriores.",
+      ) +
+      `<section class="panel">${S.bundle.history.map((h) => `<div class="row-item"><span class="dot"></span><div class="body"><h3>${esc(h.action.replaceAll("_", " "))}</h3><p>${esc(h.actor_name)} · ${stamp(h.created_at)}</p><details class="audit"><summary>Ver cambio registrado</summary><pre>${esc(JSON.stringify({ anterior: h.before_data, nuevo: h.after_data }, null, 2))}</pre></details></div></div>`).join("")}</section>`
+    );
+  }
+  function settings() {
+    return (
+      heading(
+        "Expediente y configuración",
+        "Información técnica, etapas de fabricación y plantilla para la siguiente unidad.",
+        btn("Editar expediente", "project-edit") +
+          btn("Crear desde esta unidad", "project-clone", "", "primary"),
+      ) +
+      `<div class="grid2"><section class="panel"><h2>${esc(data().title)}</h2><div class="unit-meta">${[
+        ["Unidad", data().unit],
+        ["Modelo", data().model],
+        ["Serie / VIN", data().serial],
+        ["Responsable", data().manager],
+        ["Inicio", fmt(data().start)],
+        ["Objetivo", fmt(data().target)],
+      ]
+        .map(
+          ([a, b]) =>
+            `<div><small>${a}</small>${esc(b || "Sin capturar")}</div>`,
+        )
+        .join(
+          "",
+        )}</div><p class="spaced">${status(data().status)}</p><p class="muted">${esc(data().specifications || "Agrega las especificaciones técnicas del autobús.")}</p></section><section class="panel"><div class="panel-head"><h2>Ponderación de etapas</h2>${S.boot.canValidate ? btn("Configurar", "stages", "", "small") : ""}</div>${stages()
+        .map(
+          (s) =>
+            `<div class="stage-top"><span>${esc(s.id)} · ${esc(s.name)}</span><strong>${s.weight}%</strong></div>`,
+        )
+        .join(
+          "",
+        )}<p class="muted spaced">El avance cuenta actividades finales, sin duplicar sus agrupadores. Las etapas sin actividad aportan 0%. La ponderación se fija antes de la primera liberación.</p></section></div><div class="notice spaced">La liberación interna de producción no sustituye pruebas reglamentarias ni certificaciones del vehículo. El expediente conserva sus evidencias y no se elimina al archivarlo.</div>`
+    );
+  }
+  function view() {
+    if (S.view === "projects") return projects();
+    if (!S.bundle) return projects();
+    const views = {
+      overview,
+      planning,
+      board,
+      material,
+      person: personnel,
+      model,
+      history,
+      settings,
+    };
+    if (views[S.view]) return views[S.view]();
+    if (S.view === "tasks")
+      return (
+        heading(
+          "Hojas de ruta",
+          "Instrucción de fabricación: fechas, responsable, dependencias, equipo y evidencias.",
+          btn("Exportar PDF", "pdf") +
+            btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
+        ) +
+        taskToolbar() +
+        taskTable(filteredTasks())
+      );
+    return generic(S.view);
+  }
+  function field(
+    name,
+    label,
+    value = "",
+    {
+      type = "text",
+      required = false,
+      full = false,
+      items = null,
+      hint = "",
+      min = null,
+      max = null,
+      disabled = false,
+    } = {},
+  ) {
+    const attrs = `name="${name}" ${required ? "required" : ""} ${disabled ? "disabled" : ""}`;
+    let input = items
+      ? `<select ${attrs}>${options(items, value)}</select>`
+      : type === "textarea"
+        ? `<textarea ${attrs}>${esc(value)}</textarea>`
+        : `<input ${attrs} type="${type}" value="${esc(value)}" ${min !== null ? `min="${min}"` : ""} ${max !== null ? `max="${max}"` : ""} ${type === "number" ? 'step="0.01"' : ""}>`;
+    return `<label class="field ${full ? "full" : ""}">${label}${input}${hint ? `<small>${hint}</small>` : ""}</label>`;
+  }
+  function check(name, label, value) {
+    return `<label class="field check full"><input type="checkbox" name="${name}" ${value ? "checked" : ""}>${label}</label>`;
+  }
+  function closeDialog() {
+    if (
+      $("#editForm")?.dataset.dirty === "true" &&
+      !confirm("Tienes cambios sin guardar. ¿Cerrar el formulario?")
+    )
+      return;
+    $("#editor").close();
+    document.body.classList.remove("modal-open");
+    if (closeDialog.url) {
+      URL.revokeObjectURL(closeDialog.url);
+      closeDialog.url = "";
+    }
+  }
+  function dialog(title, content, submit) {
+    const el = $("#editor");
+    el.innerHTML = `<div class="dialog-head"><h2 id="dialogTitle">${title}</h2>${btn("✕", "close", 'aria-label="Cerrar"', "ghost")}</div><div class="dialog-body">${content}</div>`;
+    document.body.classList.add("modal-open");
+    if (!el.open) el.showModal();
+    const form = $("#editForm");
+    if (form) {
+      form.addEventListener("input", () => (form.dataset.dirty = "true"));
+      form.addEventListener("change", () => (form.dataset.dirty = "true"));
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (S.busy) return;
+        S.busy = true;
+        const button = form.querySelector("[type=submit]");
+        button.disabled = true;
+        $("#formError").textContent = "";
+        try {
+          await submit(new FormData(form), form);
+          form.dataset.dirty = "false";
+          closeDialog();
+          await load();
+          notify("Guardado correctamente.");
+        } catch (error) {
+          $("#formError").textContent = error.message;
+          button.disabled = false;
+        } finally {
+          S.busy = false;
+        }
+      });
+    }
+  }
+  function formWrap(content, extra = "") {
+    return `<form id="editForm"><div class="form-grid">${content}</div><div id="formError" class="form-error" role="alert"></div><div class="form-footer"><small>Los cambios se guardan al confirmar.<br>Las fechas usan la zona de Mazatlán.</small><div class="actions">${extra}${btn("Cancelar", "close")}<button type="submit" class="primary">Guardar</button></div></div></form>`;
+  }
+  const taskOptions = () => [
+    ["", "General / sin vincular"],
+    ...records("task")
+      .filter((r) => r.data.status !== "cancelado")
+      .map((r) => [r.id, r.data.title]),
+  ];
+  const section = (t) => `<div class="section-label">${t}</div>`;
+  function filesField(r, kind) {
+    const list =
+      kind === "document" ? r?.data.files || [] : r?.data.evidence || [];
+    return (
+      section("Archivos y evidencias") +
+      `<div class="field full"><span>Archivos actuales</span>${
+        list
+          .map((id) => {
+            const f = S.bundle.files.find((f) => f.id === id);
+            return f
+              ? `<label class="field check"><input type="checkbox" name="attached" value="${id}" checked>${esc(f.label)} ${btn("Descargar", "download", `data-id="${id}"`, "small")}</label>`
+              : "";
+          })
+          .join("") || "<small>Sin archivos adjuntos.</small>"
+      }</div><label class="field full">Agregar ${kind === "document" ? "documentos o fotos" : "fotografías"}<input name="uploads" type="file" multiple accept="${kind === "document" ? ".pdf," : ""}image/jpeg,image/png,image/webp"><span class="upload-note">Máximo 8 MB por archivo. Las fotos se ajustan a 1,600 px antes de guardar.</span></label>`
+    );
+  }
+  function editRecord(kind, r = null, preset = {}) {
+    const d = { ...r?.data, ...preset };
+    let fields = field(
+      "title",
+      kind === "person" ? "Nombre completo" : "Título",
+      d.title,
+      { required: true, full: true },
+    );
+    if (kind === "task")
+      fields +=
+        field("stage", "Etapa", d.stage || stages()[0]?.id, {
+          items: stages().map((s) => [s.id, s.name]),
+        }) +
+        field("status", "Estado", d.status || "pendiente", {
+          items: S.boot.states.filter(
+            (s) => s !== "liberado" || S.boot.canValidate,
+          ),
+        }) +
+        field("personId", "Personal asignado", d.personId, {
+          items: [
+            ["", "Sin asignar"],
+            ...records("person")
+              .filter((p) => p.data.status === "activo")
+              .map((p) => [p.id, p.data.title]),
+          ],
+        }) +
+        field("owner", "Responsable / cuadrilla", d.owner) +
+        field("start", "Inicio programado", d.start, { type: "date" }) +
+        field("end", "Terminación objetivo", d.end, { type: "date" }) +
+        field("priority", "Prioridad", d.priority || "normal", {
+          items: ["normal", "alta", "urgente"],
+        }) +
+        field("hours", "Horas estimadas", d.hours ?? 0, {
+          type: "number",
+          min: 0,
+        }) +
+        field("weight", "Peso dentro de la etapa", d.weight ?? 1, {
+          type: "number",
+          min: 0.01,
+          hint: "Ponderación relativa a las otras actividades de esta etapa.",
+        }) +
+        field("parentId", "Actividad principal (opcional)", d.parentId, {
+          items: taskOptions().filter(([id]) => id !== r?.id),
+        }) +
+        section("Condiciones para ejecutar") +
+        `<div class="field full">Actividades previas que deben estar liberadas<div class="checks">${
+          records("task")
+            .filter((t) => t.id !== r?.id && t.data.status !== "cancelado")
+            .map(
+              (t) =>
+                `<label><input type="checkbox" name="dependencies" value="${t.id}" ${(d.dependencies || []).includes(t.id) ? "checked" : ""}>${esc(t.data.title)}</label>`,
+            )
+            .join("") ||
+          "<small>Las dependencias aparecerán al crear más actividades.</small>"
+        }</div></div>` +
+        check(
+          "qualityRequired",
+          "Requiere inspección de calidad aprobada",
+          d.qualityRequired !== false,
+        ) +
+        field(
+          "instructions",
+          "Instrucciones y criterio de aceptación",
+          d.instructions,
+          { type: "textarea", full: true },
+        ) +
+        field("equipment", "Equipo / herramientas requeridas", d.equipment, {
+          type: "textarea",
+          full: true,
+        }) +
+        field("blockReason", "Motivo de bloqueo", d.blockReason, {
+          full: true,
+        }) +
+        filesField(r, kind);
+    if (kind === "material")
+      fields +=
+        field("taskId", "Actividad vinculada", d.taskId, {
+          items: taskOptions(),
+          full: true,
+        }) +
+        field("category", "Tipo", d.category || "material", {
+          items: [
+            "material",
+            "herramienta",
+            "equipo",
+            "consumible",
+            "componente",
+            "servicio",
+          ],
+        }) +
+        field("status", "Estado", d.status || "solicitado", {
+          items: [
+            "solicitado",
+            "autorizado",
+            "en_adquisicion",
+            "parcial",
+            "entregado",
+            "cancelado",
+          ],
+        }) +
+        field("quantity", "Cantidad solicitada", d.quantity ?? 1, {
+          type: "number",
+          min: 0.01,
+        }) +
+        field("unit", "Unidad de medida", d.unit || "pieza", {
+          required: true,
+        }) +
+        field("received", "Cantidad recibida", d.received ?? 0, {
+          type: "number",
+          min: 0,
+        }) +
+        field(
+          "delivered",
+          "Cantidad entregada a producción",
+          d.delivered ?? 0,
+          { type: "number", min: 0 },
+        ) +
+        field("needed", "Fecha requerida", d.needed, { type: "date" }) +
+        check(
+          "critical",
+          "Crítico: impide iniciar o liberar la actividad hasta entregarlo",
+          d.critical,
+        ) +
+        field("notes", "Especificaciones / notas", d.notes, {
+          type: "textarea",
+          full: true,
+        });
+    if (kind === "person")
+      fields +=
+        field("area", "Área / especialidad", d.area) +
+        field("capacity", "Disponibilidad semanal (horas)", d.capacity ?? 48, {
+          type: "number",
+          min: 0.01,
+        }) +
+        field("status", "Disponibilidad", d.status || "activo", {
+          items: ["activo", "inactivo"],
+        }) +
+        field("notes", "Observaciones", d.notes, {
+          type: "textarea",
+          full: true,
+        });
+    if (kind === "inspection")
+      fields +=
+        field("taskId", "Actividad inspeccionada", d.taskId, {
+          items: taskOptions(),
+          required: true,
+          full: true,
+        }) +
+        field("result", "Dictamen", d.result || "pendiente", {
+          items: S.boot.canValidate
+            ? ["pendiente", "aprobado", "rechazado"]
+            : ["pendiente"],
+          disabled: !S.boot.canValidate,
+        }) +
+        field("notes", "Criterio, hallazgos y retrabajo requerido", d.notes, {
+          type: "textarea",
+          full: true,
+        }) +
+        filesField(r, kind);
+    if (kind === "change")
+      fields +=
+        field("system", "Sistema afectado", d.system) +
+        field("status", "Estado", d.status || "propuesto", {
+          items: S.boot.canValidate
+            ? [
+                "propuesto",
+                "en_desarrollo",
+                "en_pruebas",
+                "aprobado",
+                "implementado",
+                "rechazado",
+              ]
+            : ["propuesto", "en_desarrollo", "en_pruebas", "rechazado"],
+        }) +
+        field("taskId", "Actividad relacionada", d.taskId, {
+          items: taskOptions(),
+          full: true,
+        }) +
+        field("problem", "Problema detectado", d.problem, {
+          type: "textarea",
+          full: true,
+        }) +
+        field("solution", "Solución propuesta / ejecutada", d.solution, {
+          type: "textarea",
+          full: true,
+        }) +
+        field("notes", "Validación y notas técnicas", d.notes, {
+          type: "textarea",
+          full: true,
+        }) +
+        filesField(r, kind);
+    if (kind === "log")
+      fields +=
+        field("date", "Fecha de jornada", d.date || today(), {
+          type: "date",
+          required: true,
+        }) +
+        field("people", "Personal participante", d.people) +
+        field("taskId", "Actividad vinculada", d.taskId, {
+          items: taskOptions(),
+          full: true,
+        }) +
+        field("done", "Trabajos realizados", d.done, {
+          type: "textarea",
+          full: true,
+        }) +
+        field("problems", "Problemas encontrados y solución", d.problems, {
+          type: "textarea",
+          full: true,
+        }) +
+        field("next", "Pendientes y siguiente jornada", d.next, {
+          type: "textarea",
+          full: true,
+        }) +
+        filesField(r, kind);
+    if (kind === "document")
+      fields +=
+        field("category", "Categoría", d.category || "Plano", {
+          items: [
+            "Plano",
+            "Diagrama eléctrico",
+            "Diagrama neumático",
+            "Procedimiento",
+            "Manual",
+            "Componente",
+            "Plantilla de corte",
+            "Solución técnica",
+          ],
+        }) +
+        field("revision", "Revisión", d.revision || "A") +
+        field("notes", "Descripción / instrucciones", d.notes, {
+          type: "textarea",
+          full: true,
+        }) +
+        filesField(r, kind);
+    let extra =
+      r && kind === "task" ? btn("PDF", "task-pdf", `data-id="${r.id}"`) : "";
+    dialog(
+      (r ? "Editar" : "Nuevo") +
+        " · " +
+        {
+          task: "Hoja de ruta",
+          material: "Solicitud",
+          person: "Personal",
+          inspection: "Inspección",
+          change: "Cambio de ingeniería",
+          log: "Bitácora",
+          document: "Documento",
+        }[kind],
+      formWrap(fields, extra),
+      async (fd) => {
+        const payload = {};
+        for (const [k, v] of fd.entries())
+          if (!["uploads", "attached", "dependencies"].includes(k))
+            payload[k] = v;
+        if (kind === "task") {
+          payload.dependencies = fd.getAll("dependencies");
+          payload.qualityRequired = fd.has("qualityRequired");
+        }
+        if (kind === "material") payload.critical = fd.has("critical");
+        if (kind === "inspection" && !S.boot.canValidate)
+          payload.result = d.result || "pendiente";
+        if (
+          ["task", "inspection", "change", "log", "document"].includes(kind)
+        ) {
+          const key = kind === "document" ? "files" : "evidence";
+          payload[key] = fd.getAll("attached");
+          for (const file of fd.getAll("uploads").filter((f) => f.size)) {
+            const f = await uploadFile(
+              file,
+              kind === "document" ? "document" : "evidence",
+              file.name,
+              "",
+            );
+            payload[key].push(f.id);
+          }
+        }
+        await api(
+          r ? "/records/" + r.id : "/projects/" + S.projectId + "/records",
+          {
+            method: r ? "PATCH" : "POST",
+            body: r
+              ? { version: r.version, data: payload }
+              : { kind, data: payload },
+          },
+        );
+      },
+    );
+  }
+  function editProject(mode) {
+    const isEdit = mode === "edit",
+      d = isEdit ? data() : {},
+      title = isEdit ? "Editar expediente" : "Nuevo autobús";
+    let fields =
+      field("title", "Nombre del proyecto", d.title, {
+        required: true,
+        full: true,
+      }) +
+      field("unit", "Número de unidad / proyecto", d.unit, { required: true }) +
+      field("model", "Modelo", d.model) +
+      field("serial", "Serie / VIN", d.serial) +
+      field("manager", "Responsable de fabricación", d.manager) +
+      field("start", "Fecha de inicio", d.start || today(), { type: "date" }) +
+      field("target", "Terminación objetivo", d.target, { type: "date" }) +
+      field("specifications", "Especificaciones técnicas", d.specifications, {
+        type: "textarea",
+        full: true,
+      });
+    if (isEdit)
+      fields += field("status", "Estado del proyecto", d.status, {
+        items: S.boot.canValidate
+          ? ["activo", "pausado", "liberado", "archivado"]
+          : ["activo", "pausado", "archivado"],
+      });
+    else
+      fields += field(
+        "templateId",
+        "Usar estructura de otro autobús",
+        mode === "clone" ? S.projectId : "",
+        {
+          items: [
+            ["", "Plantilla estándar · 15 etapas"],
+            ...S.boot.projects.map((p) => [
+              p.id,
+              p.data.unit + " · " + p.data.title,
+            ]),
+          ],
+          full: true,
+          hint: "Copia etapas e instrucciones. Reinicia estados, fechas, responsables y evidencias. Las solicitudes e inspecciones se registran para la nueva unidad.",
+        },
+      );
+    dialog(title, formWrap(fields), async (fd) => {
+      const payload = Object.fromEntries(fd);
+      const p = await api(isEdit ? "/projects/" + S.projectId : "/projects", {
+        method: isEdit ? "PATCH" : "POST",
+        body: isEdit
+          ? { version: S.bundle.project.version, data: payload }
+          : payload,
+      });
+      S.projectId = p.id;
+      S.view = "overview";
+    });
+  }
+  function editStages() {
+    const row = (s) =>
+      `<div class="stage-editor field full" data-stage-row><label>Código<input name="stageId" value="${esc(s.id)}" required maxlength="20"></label><label>Nombre<input name="stageName" value="${esc(s.name)}" required maxlength="100"></label><label>Peso %<input name="stageWeight" value="${s.weight}" type="number" min="0.01" max="100" step="0.01" required></label>${btn("Quitar", "stage-remove", "", "small")}</div>`;
+    dialog(
+      "Etapas y ponderación",
+      formWrap(
+        `<div class="notice field full">Deben sumar exactamente 100%. No se pueden modificar después de liberar la primera actividad. Conserva el código de las etapas que ya tengan actividades.</div><div id="stageRows" class="field full">${stages().map(row).join("")}</div><div class="field full">${btn("+ Agregar etapa", "stage-add")}</div>`,
+      ),
+      async (fd) => {
+        const ids = fd.getAll("stageId"),
+          names = fd.getAll("stageName"),
+          weights = fd.getAll("stageWeight");
+        await api("/projects/" + S.projectId, {
+          method: "PATCH",
+          body: {
+            version: S.bundle.project.version,
+            data: {
+              stages: ids.map((id, i) => ({
+                id,
+                name: names[i],
+                weight: Number(weights[i]),
+              })),
+            },
+          },
+        });
+      },
+    );
+    $("#editor").querySelector('[data-action="stage-add"]').onclick = () => {
+      $("#stageRows").insertAdjacentHTML(
+        "beforeend",
+        row({ id: "", name: "", weight: 1 }),
+      );
+      $("#editForm").dataset.dirty = "true";
+    };
+  }
+
+  async function imageBlob(file) {
+    if (!file.type.startsWith("image/")) return file;
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      return await new Promise((resolve) =>
+        c.toBlob(resolve, "image/jpeg", 0.82),
+      );
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  async function uploadFile(file, kind, label, notes) {
+    const maxMB = kind === "model" ? 24 : 8;
+    if (file.size > maxMB * 1024 * 1024)
+      throw Error("El archivo " + file.name + " supera " + maxMB + " MB.");
+    const blob = kind !== "model" ? await imageBlob(file) : file;
+    const base64 = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result.split(",")[1]);
+      r.onerror = () => reject(Error("No se pudo leer el archivo."));
+      r.readAsDataURL(blob);
+    });
+    return api("/projects/" + S.projectId + "/files", {
+      method: "POST",
+      body: {
+        name: blob !== file ? file.name.replace(/\.[^.]+$/, ".jpg") : file.name,
+        kind,
+        label,
+        notes,
+        base64,
+      },
+    });
+  }
+  function uploadDialog(kind) {
+    dialog(
+      kind === "model" ? "Cargar versión del simulador" : "Cargar documento",
+      formWrap(
+        field("label", "Nombre / versión", "", { required: true, full: true }) +
+          field("notes", "Notas de la versión o documento", "", {
+            type: "textarea",
+            full: true,
+          }) +
+          `<label class="field full">Archivo ${kind === "model" ? "HTML autónomo" : "PDF o imagen"}<input type="file" name="file" required accept="${kind === "model" ? ".html,.htm" : ".pdf,image/jpeg,image/png,image/webp"}"><small>Hasta ${kind === "model" ? 24 : 8} MB. ${kind === "model" ? "Carga el HTML completo con su modelo integrado. Después usa «Publicar» para hacerlo vigente. Los recursos locales externos deben estar embebidos." : ""}</small></label>`,
+      ),
+      async (fd) => {
+        await uploadFile(
+          fd.get("file"),
+          kind,
+          fd.get("label"),
+          fd.get("notes"),
+        );
+      },
+    );
+  }
+  async function showModel(id) {
+    if (!id) return;
+    const f = S.bundle.files.find((f) => f.id === id && f.kind === "model");
+    if (!f) return;
+    const project = S.projectId;
+    S.modelId = id;
+    const blob = await api("/files/" + id, { binary: true });
+    if (S.view !== "model" || S.modelId !== id || S.projectId !== project)
+      return;
+    releaseModel();
+    S.modelUrl = URL.createObjectURL(
+      new Blob([await blob.text()], { type: "text/html" }),
+    );
+    const frame = document.createElement("iframe");
+    frame.title = f.label;
+    frame.sandbox = "allow-scripts allow-downloads";
+    frame.allow = "fullscreen";
+    frame.src = S.modelUrl;
+    $("#modelFrame").replaceChildren(frame);
+  }
+  async function download(id) {
+    const f = S.bundle.files.find((f) => f.id === id);
+    if (!f) return;
+    const blob = await api("/files/" + id, { binary: true }),
+      url = URL.createObjectURL(blob),
+      a = document.createElement("a");
+    a.href = url;
+    a.download = f.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  async function preview(id) {
+    const f = S.bundle.files.find((f) => f.id === id);
+    const blob = await api("/files/" + id, { binary: true });
+    closeDialog.url = URL.createObjectURL(blob);
+    dialog(
+      esc(f.label),
+      `<img class="preview-img" src="${closeDialog.url}" alt="${esc(f.label)}">`,
+    );
+  }
+  function pdf(taskId) {
+    if (!window.jspdf?.jsPDF)
+      throw Error("No se cargó el generador PDF. Actualiza la página.");
+    const doc = new window.jspdf.jsPDF({ orientation: "portrait" }),
+      p = data();
+    let y = 40;
+    doc.setFillColor(24, 29, 40);
+    doc.rect(0, 0, 210, 31, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(19);
+    doc.text("AUTECO / CARLAB CLOUD", 14, 14);
+    doc.setFontSize(9);
+    doc.text("CONTROL DE FABRICACIÓN", 14, 23);
+    doc.setTextColor(30, 35, 48);
+    doc.setFontSize(12);
+    const titleLines = doc.splitTextToSize(`${p.unit} · ${p.title}`, 180);
+    doc.text(titleLines, 14, y);
+    y += titleLines.length * 6 + 5;
+    doc.setFontSize(9);
+    const metaLines = doc.splitTextToSize(
+      `Emisión: ${stamp(new Date())} · Responsable: ${p.manager || "Por asignar"}`,
+      180,
+    );
+    doc.text(metaLines, 14, y);
+    y += metaLines.length * 5 + 5;
+    const table = (title, head, body) => {
+      if (y > 240) {
+        doc.addPage();
+        y = 20;
+      }
+      doc.setFontSize(11);
+      doc.text(title, 14, y);
+      doc.autoTable({
+        startY: y + 5,
+        head: [head],
+        body: body.length ? body : [["Sin registros"]],
+        theme: "grid",
+        styles: { fontSize: 8, cellPadding: 3, overflow: "linebreak" },
+        headStyles: { fillColor: [36, 43, 58] },
+        margin: { left: 14, right: 14, top: 18, bottom: 18 },
+      });
+      y = doc.lastAutoTable.finalY + 12;
+    };
+    let ts = taskId ? [find(taskId)] : filteredTasks();
+    if (S.view === "planning" && !taskId) {
+      const d = new Date(S.date + "T12:00:00");
+      let start = new Date(d),
+        end = new Date(d);
+      if (S.period === "week") {
+        start.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+        end = new Date(start);
+        end.setDate(start.getDate() + 6);
+      }
+      if (S.period === "month") {
+        start = new Date(d.getFullYear(), d.getMonth(), 1, 12);
+        end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 12);
+      }
+      const a = start.toISOString().slice(0, 10),
+        b = end.toISOString().slice(0, 10);
+      ts = ts.filter(
+        (r) =>
+          (r.data.start || r.data.end) <= b &&
+          (r.data.end || r.data.start) >= a,
+      );
+      table("Periodo de planificación", ["Desde", "Hasta"], [[a, b]]);
+    }
+    if (taskId) {
+      const t = ts[0];
+      table(
+        "Hoja de ruta HR-" + t.folio,
+        ["Campo", "Detalle"],
+        [
+          ["Actividad", t.data.title],
+          ["Etapa", stageName(t.data.stage)],
+          [
+            "Responsable",
+            find(t.data.personId)?.data.title || t.data.owner || "",
+          ],
+          ["Programa", (t.data.start || "") + " / " + (t.data.end || "")],
+          ["Estado", labels[t.data.status]],
+          ["Instrucciones", t.data.instructions || ""],
+          ["Equipo", t.data.equipment || ""],
+          [
+            "Actividades previas",
+            t.data.dependencies.map((id) => find(id)?.data.title).join("\n"),
+          ],
+          ["Bloqueo", t.data.blockReason || ""],
+        ],
+      );
+    } else if (
+      ["overview", "tasks", "board", "planning", "settings"].includes(S.view)
+    ) {
+      table(
+        "Avance",
+        ["Ejecutado", "Validado", "Bloqueadas"],
+        [
+          [
+            S.bundle.metrics.executed + "%",
+            S.bundle.metrics.validated + "%",
+            S.bundle.metrics.blocked,
+          ],
+        ],
+      );
+      table(
+        "Actividades",
+        ["Folio / Actividad", "Responsable", "Inicio / Fin", "Estado"],
+        ts.map((t) => [
+          "HR-" + t.folio + " / " + t.data.title,
+          find(t.data.personId)?.data.title || t.data.owner || "",
+          (t.data.start || "") + "\n" + (t.data.end || ""),
+          labels[t.data.status],
+        ]),
+      );
+    }
+    if (taskId || ["material", "overview", "planning"].includes(S.view))
+      table(
+        "Materiales y equipos",
+        ["Solicitud", "Solicitado", "Recibido / Entregado", "Estado"],
+        records("material")
+          .filter((r) => !taskId || r.data.taskId === taskId)
+          .map((r) => [
+            r.data.title,
+            r.data.quantity + " " + r.data.unit,
+            r.data.received + " / " + r.data.delivered,
+            labels[r.data.status],
+          ]),
+      );
+    if (taskId || S.view === "inspection")
+      table(
+        "Control de calidad",
+        ["Inspección", "Actividad", "Dictamen", "Notas"],
+        records("inspection")
+          .filter((r) => !taskId || r.data.taskId === taskId)
+          .map((r) => [
+            r.data.title,
+            find(r.data.taskId)?.data.title || "",
+            labels[r.data.result],
+            r.data.notes || "",
+          ]),
+      );
+    if (["log", "change", "document"].includes(S.view))
+      table(
+        NAV.find((n) => n[0] === S.view)[2],
+        ["Registro", "Detalle", "Seguimiento"],
+        records(S.view).map((r) => [
+          r.data.title,
+          r.data.done || r.data.problem || r.data.notes || "",
+          r.data.next || r.data.solution || r.data.revision || "",
+        ]),
+      );
+    if (taskId) {
+      table(
+        "Validación",
+        ["Responsable de ejecución", "Calidad / liberación"],
+        [
+          [
+            "Nombre y firma: ____________________",
+            "Nombre y firma: ____________________",
+          ],
+        ],
+      );
+    }
+    const pages = doc.internal.getNumberOfPages();
+    for (let i = 1; i <= pages; i++) {
+      doc.setPage(i);
+      doc.setFontSize(8);
+      doc.setTextColor(120);
+      doc.text("AUTECO · Documento operativo · " + i + " / " + pages, 14, 289);
+    }
+    doc.save(
+      (
+        "AUTECO_" +
+        p.unit +
+        "_" +
+        (taskId ? "HR_" + find(taskId).folio : S.view) +
+        ".pdf"
+      ).replace(/[^a-zA-Z0-9_.-]/g, "_"),
+    );
+  }
+  async function moveTask(id, state) {
+    const r = find(id);
+    if (!r || r.data.status === state) return;
+    if (state === "bloqueado") {
+      editRecord("task", r, { status: state });
+      return;
+    }
+    await api("/records/" + id, {
+      method: "PATCH",
+      body: { version: r.version, data: { status: state } },
+    });
+    await load();
+    notify("Actividad actualizada.");
+  }
+  document.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-action]");
+    if (!b) return;
+    const a = b.dataset.action;
+    try {
+      if (a === "stage-remove") {
+        b.closest("[data-stage-row]").remove();
+        $("#editForm").dataset.dirty = "true";
+      } else if (a === "view") {
+        releaseModel();
+        S.view = b.dataset.view;
+        S.search = "";
+        S.stage = "";
+        S.status = "";
+        render();
+        window.scrollTo(0, 0);
+      } else if (a === "menu") $("#sidebar").classList.toggle("open");
+      else if (a === "close") closeDialog();
+      else if (a === "refresh") await load();
+      else if (a === "logout") {
+        localStorage.removeItem("carlabToken");
+        location.replace("/?access=account");
+      } else if (a === "select-project") {
+        S.view = "overview";
+        S.modelId = "";
+        await load(b.dataset.id);
+      } else if (a === "project-new") editProject("new");
+      else if (a === "project-edit") editProject("edit");
+      else if (a === "project-clone") editProject("clone");
+      else if (a === "new") editRecord(b.dataset.kind);
+      else if (a === "edit") {
+        const r = find(b.dataset.id);
+        editRecord(r.kind, r);
+      } else if (a === "stages") editStages();
+      else if (a === "period") {
+        S.period = b.dataset.period;
+        render();
+      } else if (a === "today") {
+        S.date = today();
+        render();
+      } else if (a === "date-step") {
+        const d = new Date(S.date + "T12:00:00"),
+          n = Number(b.dataset.step);
+        if (S.period === "month") {
+          d.setDate(1);
+          d.setMonth(d.getMonth() + n);
+        } else d.setDate(d.getDate() + n * (S.period === "week" ? 7 : 1));
+        S.date = d.toISOString().slice(0, 10);
+        render();
+      } else if (a === "upload") uploadDialog(b.dataset.kind);
+      else if (a === "download") await download(b.dataset.id);
+      else if (a === "preview") await preview(b.dataset.id);
+      else if (a === "model-view") {
+        S.modelId = b.dataset.id;
+        render();
+      } else if (a === "model-publish") {
+        b.disabled = true;
+        await api("/projects/" + S.projectId, {
+          method: "PATCH",
+          body: {
+            version: S.bundle.project.version,
+            data: { activeModelId: b.dataset.id },
+          },
+        });
+        S.modelId = b.dataset.id;
+        await load();
+        notify("Versión publicada como vigente.");
+      } else if (a === "fullscreen") await $("#modelFrame").requestFullscreen();
+      else if (a === "pdf") pdf();
+      else if (a === "task-pdf") pdf(b.dataset.id);
+    } catch (error) {
+      notify(error.message, true);
+      b.disabled = false;
+    }
+  });
+  document.addEventListener("change", async (e) => {
+    try {
+      if (e.target.id === "projectSelect") {
+        S.modelId = "";
+        await load(e.target.value);
+      }
+      if (e.target.id === "stageFilter") {
+        S.stage = e.target.value;
+        render();
+      }
+      if (e.target.id === "statusFilter") {
+        S.status = e.target.value;
+        render();
+      }
+      if (e.target.id === "planDate" && e.target.value) {
+        S.date = e.target.value;
+        render();
+      }
+    } catch (error) {
+      if (e.target.id === "projectSelect") e.target.value = S.projectId;
+      notify(error.message, true);
+    }
+  });
+  document.addEventListener("input", (e) => {
+    if (e.target.id === "taskSearch") {
+      S.search = e.target.value;
+      clearTimeout(S.searchTimer);
+      const pos = e.target.selectionStart;
+      S.searchTimer = setTimeout(() => {
+        render();
+        $("#taskSearch")?.focus();
+        $("#taskSearch")?.setSelectionRange(pos, pos);
+      }, 250);
+    }
+  });
+  document.addEventListener("dragstart", (e) => {
+    const c = e.target.closest("[data-drag]");
+    if (c) {
+      S.drag = c.dataset.drag;
+      e.dataTransfer.setData("text/plain", S.drag);
+    }
+  });
+  document.addEventListener("dragover", (e) => {
+    const lane = e.target.closest("[data-lane]");
+    if (lane) {
+      e.preventDefault();
+      lane.classList.add("dragover");
+    }
+  });
+  document.addEventListener("dragleave", (e) =>
+    e.target.closest("[data-lane]")?.classList.remove("dragover"),
+  );
+  document.addEventListener("drop", async (e) => {
+    const lane = e.target.closest("[data-lane]");
+    if (!lane) return;
+    e.preventDefault();
+    lane.classList.remove("dragover");
+    try {
+      await moveTask(S.drag, lane.dataset.lane);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      S.drag = null;
+    }
+  });
+  $("#editor").addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeDialog();
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if ($("#editForm")?.dataset.dirty === "true") {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+  load().catch((error) => {
+    $("#app").innerHTML =
+      `<div class="boot"><strong>AUTECO</strong><p>${esc(error.message)}</p><div class="actions">${btn("Volver a intentar", "refresh")}<a class="button" href="/?access=account">Ir al acceso CARLAB</a>${btn("Cerrar sesión", "logout")}</div></div>`;
+  });
+})();

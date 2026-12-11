@@ -1,0 +1,1134 @@
+"use strict";
+const express = require("express");
+const { randomUUID } = require("crypto");
+
+const STAGES = [
+  "Ingeniería y diseño",
+  "Preparación de chasis",
+  "Fabricación estructural",
+  "Tratamiento y pintura estructural",
+  "Laminado exterior",
+  "Instalación de puertas",
+  "Instalación eléctrica",
+  "Instalación neumática",
+  "Aire acondicionado",
+  "Fabricación de interiores",
+  "Instalación de cristales",
+  "Pintura exterior",
+  "Equipamiento y acabados",
+  "Pruebas y control de calidad",
+  "Liberación final",
+].map((name, i) => ({
+  id: String(i + 1).padStart(2, "0"),
+  name,
+  weight: [5, 5, 18, 5, 10, 5, 10, 5, 7, 10, 5, 5, 5, 4, 1][i],
+}));
+const STATES = [
+  "pendiente",
+  "programado",
+  "en_proceso",
+  "bloqueado",
+  "inspeccion",
+  "liberado",
+  "cancelado",
+];
+const KINDS = [
+  "task",
+  "material",
+  "person",
+  "inspection",
+  "change",
+  "log",
+  "document",
+];
+const FIELDS = {
+  task: [
+    "title",
+    "stage",
+    "start",
+    "end",
+    "owner",
+    "personId",
+    "priority",
+    "status",
+    "weight",
+    "hours",
+    "parentId",
+    "dependencies",
+    "evidence",
+    "instructions",
+    "equipment",
+    "qualityRequired",
+    "blockReason",
+  ],
+  material: [
+    "title",
+    "taskId",
+    "category",
+    "quantity",
+    "unit",
+    "received",
+    "delivered",
+    "status",
+    "needed",
+    "critical",
+    "notes",
+  ],
+  person: ["title", "area", "capacity", "status", "notes"],
+  inspection: ["title", "taskId", "result", "notes", "evidence"],
+  change: [
+    "title",
+    "system",
+    "problem",
+    "solution",
+    "taskId",
+    "status",
+    "notes",
+    "evidence",
+  ],
+  log: [
+    "title",
+    "date",
+    "people",
+    "done",
+    "problems",
+    "next",
+    "taskId",
+    "evidence",
+  ],
+  document: ["title", "category", "revision", "notes", "files"],
+};
+function error(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+function assert(ok, message, status = 400) {
+  if (!ok) throw error(status, message);
+}
+function company(s) {
+  return String(s || "")
+    .trim()
+    .toLowerCase();
+}
+function engineeringBoundary(user, route) {
+  if (user.role !== "ingenieria") return null;
+  if (company(user.empresa) !== "auteco")
+    return "El rol ingeniería requiere la empresa auteco.";
+  if (
+    route.replace(/\/$/, "") !== "/api/auth/me" &&
+    !route.startsWith("/api/auteco/")
+  )
+    return "Ingeniería tiene acceso exclusivamente a AUTECO.";
+  return null;
+}
+function canAccess(user) {
+  return (
+    user.role === "admin" ||
+    (user.role === "ingenieria" && company(user.empresa) === "auteco")
+  );
+}
+function text(v, max = 4000) {
+  assert(typeof v === "string", "El texto tiene un formato inválido.");
+  assert(v.length <= max, "El texto supera el tamaño permitido.");
+  return v.trim();
+}
+function date(v) {
+  if (!v) return "";
+  assert(
+    /^\d{4}-\d{2}-\d{2}$/.test(v) &&
+      !Number.isNaN(Date.parse(v)) &&
+      new Date(v).toISOString().slice(0, 10) === v,
+    "Fecha inválida.",
+  );
+  return v;
+}
+function number(v, min, max) {
+  const n = Number(v);
+  assert(
+    Number.isFinite(n) && n >= min && n <= max,
+    "Cantidad fuera de rango.",
+  );
+  return n;
+}
+function choice(v, options) {
+  assert(options.includes(v), "Estado u opción inválida.");
+  return v;
+}
+function ids(v) {
+  assert(
+    Array.isArray(v) &&
+      v.length <= 100 &&
+      v.every((x) => typeof x === "string" && x.length < 100),
+    "Lista de referencias inválida.",
+  );
+  return [...new Set(v)];
+}
+function stages(v) {
+  assert(
+    Array.isArray(v) && v.length > 0 && v.length <= 30,
+    "Configura entre 1 y 30 etapas.",
+  );
+  const out = v.map((x) => ({
+    id: text(x.id, 20),
+    name: text(x.name, 100),
+    weight: number(x.weight, 0.01, 100),
+  }));
+  assert(
+    out.every((x) => x.id && x.name) &&
+      new Set(out.map((x) => x.id)).size === out.length,
+    "Las etapas necesitan códigos únicos y nombre.",
+  );
+  assert(
+    Math.abs(out.reduce((n, x) => n + x.weight, 0) - 100) < 0.001,
+    "Las ponderaciones deben sumar 100%.",
+  );
+  return out;
+}
+function clean(kind, raw, old = {}) {
+  assert(KINDS.includes(kind), "Tipo de registro inválido.");
+  assert(
+    raw && typeof raw === "object" && !Array.isArray(raw),
+    "Registro inválido.",
+  );
+  const d = { ...old };
+  for (const key of Object.keys(raw)) {
+    assert(FIELDS[kind].includes(key), "Campo no permitido: " + key);
+    d[key] = raw[key];
+  }
+  const defaults = {
+    task: {
+      status: "pendiente",
+      priority: "normal",
+      weight: 1,
+      hours: 0,
+      dependencies: [],
+      evidence: [],
+      qualityRequired: true,
+    },
+    material: {
+      status: "solicitado",
+      category: "material",
+      quantity: 1,
+      received: 0,
+      delivered: 0,
+      unit: "pieza",
+      critical: false,
+    },
+    person: { status: "activo", capacity: 48 },
+    inspection: { result: "pendiente", evidence: [] },
+    change: { status: "propuesto", evidence: [] },
+    log: { evidence: [] },
+    document: { files: [] },
+  };
+  const out = { ...defaults[kind], ...d };
+  for (const key of Object.keys(out)) {
+    if (["dependencies", "evidence", "files"].includes(key))
+      out[key] = ids(out[key]);
+    else if (["qualityRequired", "critical"].includes(key))
+      assert(typeof out[key] === "boolean", "Valor lógico inválido.");
+    else if (
+      [
+        "weight",
+        "hours",
+        "quantity",
+        "received",
+        "delivered",
+        "capacity",
+      ].includes(key)
+    )
+      out[key] = number(
+        out[key],
+        ["weight", "quantity", "capacity"].includes(key) ? 0.01 : 0,
+        100000,
+      );
+    else if (["start", "end", "needed", "date"].includes(key))
+      out[key] = date(out[key]);
+    else
+      out[key] = text(
+        out[key],
+        ["title", "owner", "area", "people", "system"].includes(key)
+          ? 200
+          : 6000,
+      );
+  }
+  assert(out.title, "Escribe un título.");
+  if (kind === "task") {
+    choice(out.status, STATES);
+    choice(out.priority, ["normal", "alta", "urgente"]);
+    assert(
+      !out.start || !out.end || out.start <= out.end,
+      "El término no puede ser anterior al inicio.",
+    );
+  }
+  if (kind === "material") {
+    choice(out.status, [
+      "solicitado",
+      "autorizado",
+      "en_adquisicion",
+      "parcial",
+      "entregado",
+      "cancelado",
+    ]);
+    choice(out.category, [
+      "material",
+      "herramienta",
+      "equipo",
+      "consumible",
+      "componente",
+      "servicio",
+    ]);
+    assert(
+      out.delivered <= out.received && out.received <= out.quantity,
+      "Debe cumplirse: entregado ≤ recibido ≤ solicitado.",
+    );
+    assert(
+      out.status !== "entregado" || out.delivered === out.quantity,
+      "Para cerrar la solicitud entrega la cantidad completa.",
+    );
+    assert(
+      out.status !== "parcial" || out.received > 0,
+      "Registra la recepción parcial.",
+    );
+  }
+  if (kind === "person") choice(out.status, ["activo", "inactivo"]);
+  if (kind === "inspection")
+    choice(out.result, ["pendiente", "aprobado", "rechazado"]);
+  if (kind === "change")
+    choice(out.status, [
+      "propuesto",
+      "en_desarrollo",
+      "en_pruebas",
+      "aprobado",
+      "implementado",
+      "rechazado",
+    ]);
+  return out;
+}
+function metrics(
+  project,
+  records,
+  today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Mazatlan",
+  }).format(new Date()),
+) {
+  const tasks = records.filter(
+    (r) => r.kind === "task" && r.data.status !== "cancelado",
+  );
+  // Parent items organize the plan; only leaf activities contribute to progress.
+  const parents = new Set(tasks.map((r) => r.data.parentId).filter(Boolean));
+  const leaf = tasks.filter((r) => !parents.has(r.id));
+  const breakdown = project.data.stages.map((s) => {
+    const list = leaf.filter((r) => r.data.stage === s.id),
+      total = list.reduce((n, r) => n + r.data.weight, 0);
+    return {
+      ...s,
+      tasks: list.length,
+      validated: total
+        ? (list
+            .filter((r) => r.data.status === "liberado")
+            .reduce((n, r) => n + r.data.weight, 0) /
+            total) *
+          100
+        : 0,
+      executed: total
+        ? (list
+            .filter((r) => ["inspeccion", "liberado"].includes(r.data.status))
+            .reduce((n, r) => n + r.data.weight, 0) /
+            total) *
+          100
+        : 0,
+    };
+  });
+  return {
+    validated:
+      Math.round(
+        breakdown.reduce((n, s) => n + (s.validated * s.weight) / 100, 0) * 10,
+      ) / 10,
+    executed:
+      Math.round(
+        breakdown.reduce((n, s) => n + (s.executed * s.weight) / 100, 0) * 10,
+      ) / 10,
+    stages: breakdown,
+    tasks: tasks.length,
+    overdue: tasks.filter(
+      (r) => r.data.end && r.data.end < today && r.data.status !== "liberado",
+    ).length,
+    blocked: tasks.filter((r) => r.data.status === "bloqueado").length,
+    pendingMaterials: records.filter(
+      (r) =>
+        r.kind === "material" &&
+        !["entregado", "cancelado"].includes(r.data.status),
+    ).length,
+    quality: records.filter(
+      (r) => r.kind === "inspection" && r.data.result !== "aprobado",
+    ).length,
+  };
+}
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT NULL DEFAULT 'auteco' CHECK(company='auteco'), data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
+CREATE TABLE IF NOT EXISTS auteco_records(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),kind TEXT NOT NULL CHECK(kind IN ('task','material','person','inspection','change','log','document')),folio BIGSERIAL UNIQUE,data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS auteco_records_project ON auteco_records(project_id,kind);
+CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),name TEXT NOT NULL,mime TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('evidence','document','model')),label TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',bytes BYTEA NOT NULL,size INTEGER NOT NULL,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
+CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
+`;
+function register(app, { pool, authRequired }) {
+  const router = express.Router();
+  let readyPromise;
+  function ready() {
+    if (!readyPromise)
+      readyPromise = pool.query(SCHEMA).catch((e) => {
+        readyPromise = null;
+        throw e;
+      });
+    return readyPromise;
+  }
+  const wrap = (fn) => (req, res, next) =>
+    Promise.resolve()
+      .then(() => fn(req, res))
+      .catch(next);
+  router.use(authRequired, (req, res, next) =>
+    canAccess(req.user)
+      ? next()
+      : res.status(403).json({ error: "Acceso reservado a AUTECO." }),
+  );
+  router.use((req, res, next) =>
+    ready()
+      .then(() => {
+        res.set("Cache-Control", "no-store");
+        next();
+      })
+      .catch(next),
+  );
+  const getProject = async (db, id, lock = false) => {
+    const r = await db.query(
+      "SELECT * FROM auteco_projects WHERE id=$1 AND company='auteco'" +
+        (lock ? " FOR UPDATE" : ""),
+      [id],
+    );
+    assert(r.rows[0], "Proyecto no encontrado.", 404);
+    return r.rows[0];
+  };
+  const getRecords = async (db, id) =>
+    (
+      await db.query(
+        "SELECT * FROM auteco_records WHERE project_id=$1 ORDER BY folio",
+        [id],
+      )
+    ).rows;
+  const audit = async (db, req, pid, rid, action, before, after) =>
+    db.query(
+      "INSERT INTO auteco_audit(project_id,record_id,actor,actor_name,action,before_data,after_data) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [
+        pid,
+        rid,
+        req.user.id,
+        req.user.nombre || req.user.email || req.user.id,
+        action,
+        before ? JSON.stringify(before) : null,
+        after ? JSON.stringify(after) : null,
+      ],
+    );
+  async function transaction(fn) {
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const result = await fn(db);
+      await db.query("COMMIT");
+      return result;
+    } catch (e) {
+      await db.query("ROLLBACK");
+      throw e;
+    } finally {
+      db.release();
+    }
+  }
+  function projectData(raw, old) {
+    const allowed = [
+      "title",
+      "unit",
+      "model",
+      "serial",
+      "start",
+      "target",
+      "manager",
+      "specifications",
+      "status",
+      "stages",
+      "activeModelId",
+    ];
+    assert(raw && typeof raw === "object", "Proyecto inválido.");
+    Object.keys(raw).forEach((k) =>
+      assert(allowed.includes(k), "Campo no permitido: " + k),
+    );
+    const d = { status: "activo", stages: STAGES, ...old, ...raw };
+    for (const k of Object.keys(d)) {
+      if (k === "stages") d[k] = stages(d[k]);
+      else if (["start", "target"].includes(k)) d[k] = date(d[k]);
+      else d[k] = text(d[k], k === "specifications" ? 10000 : 200);
+    }
+    assert(d.title && d.unit, "Nombre y número de unidad son obligatorios.");
+    choice(d.status, ["activo", "pausado", "liberado", "archivado"]);
+    assert(
+      !d.start || !d.target || d.start <= d.target,
+      "Revisa las fechas del proyecto.",
+    );
+    return d;
+  }
+  async function validateRecord(db, project, records, kind, d, id, user, old) {
+    const tasks = records.filter((r) => r.kind === "task");
+    const task = (t) => tasks.find((r) => r.id === t);
+    if (d.taskId)
+      assert(task(d.taskId), "La actividad no pertenece a este proyecto.");
+    if (kind === "task") {
+      assert(
+        project.data.stages.some((s) => s.id === d.stage),
+        "Selecciona una etapa del proyecto.",
+      );
+      if (d.personId)
+        assert(
+          records.some(
+            (r) =>
+              r.kind === "person" &&
+              r.id === d.personId &&
+              r.data.status === "activo",
+          ),
+          "Responsable no disponible.",
+        );
+      for (const dep of [
+        ...d.dependencies,
+        ...(d.parentId ? [d.parentId] : []),
+      ])
+        assert(dep !== id && task(dep), "Referencia de actividad inválida.");
+      const nodes = new Map(tasks.map((r) => [r.id, r.data]));
+      nodes.set(id, d);
+      for (const field of ["dependencies", "parentId", "execution"]) {
+        const visited = new Set(),
+          active = new Set();
+        function visit(n) {
+          if (active.has(n))
+            throw error(400, "La planificación contiene un ciclo.");
+          if (visited.has(n)) return;
+          active.add(n);
+          const node = nodes.get(n);
+          const edges =
+            field === "execution"
+              ? [
+                  ...(node?.dependencies || []),
+                  ...[...nodes]
+                    .filter(([, value]) => value.parentId === n)
+                    .map(([key]) => key),
+                ]
+              : field === "dependencies"
+                ? node?.dependencies || []
+                : node?.parentId
+                  ? [node.parentId]
+                  : [];
+          for (const c of edges) visit(c);
+          active.delete(n);
+          visited.add(n);
+        }
+        for (const n of nodes.keys()) visit(n);
+      }
+      if (["en_proceso", "inspeccion", "liberado"].includes(d.status)) {
+        assert(
+          d.dependencies.every((dep) => task(dep).data.status === "liberado"),
+          "Primero libera las actividades previas.",
+          409,
+        );
+        assert(
+          !records.some(
+            (r) =>
+              r.kind === "material" &&
+              r.data.taskId === id &&
+              r.data.critical &&
+              !["entregado", "cancelado"].includes(r.data.status),
+          ),
+          "Hay materiales críticos pendientes para esta actividad.",
+          409,
+        );
+      }
+      if (d.status === "bloqueado")
+        assert(d.blockReason, "Describe el motivo del bloqueo.");
+      if (d.status === "liberado") {
+        assert(
+          user.role === "admin",
+          "Solo administración/calidad puede liberar actividades.",
+          403,
+        );
+        assert(
+          old?.status === "inspeccion" || old?.status === "liberado",
+          "Envía primero la actividad a inspección.",
+          409,
+        );
+        const checks = records.filter(
+          (r) => r.kind === "inspection" && r.data.taskId === id,
+        );
+        assert(
+          !checks.some((r) => r.data.result !== "aprobado"),
+          "Hay inspecciones o defectos sin resolver.",
+          409,
+        );
+        if (d.qualityRequired)
+          assert(
+            checks.length > 0,
+            "Registra al menos una inspección aprobada.",
+            409,
+          );
+        assert(
+          tasks
+            .filter((r) => r.data.parentId === id)
+            .every((r) => ["liberado", "cancelado"].includes(r.data.status)),
+          "Faltan subactividades por liberar.",
+          409,
+        );
+      }
+      if (old?.status === "liberado") {
+        assert(
+          user.role === "admin",
+          "Solo administración/calidad puede reabrir una actividad.",
+          403,
+        );
+        if (d.status !== "liberado")
+          assert(
+            !tasks.some(
+              (r) =>
+                r.id !== id &&
+                r.data.dependencies.includes(id) &&
+                ["en_proceso", "inspeccion", "liberado"].includes(
+                  r.data.status,
+                ),
+            ),
+            "Reabre primero las actividades posteriores.",
+            409,
+          );
+        else
+          assert(
+            FIELDS.task.every(
+              (key) => JSON.stringify(d[key]) === JSON.stringify(old[key]),
+            ),
+            "Reabre la actividad antes de modificarla.",
+            409,
+          );
+      }
+      if (d.parentId)
+        assert(
+          task(d.parentId).data.status !== "liberado",
+          "Reabre la actividad principal antes de agregar subtareas.",
+          409,
+        );
+    }
+    if (kind === "inspection") {
+      assert(d.taskId, "Selecciona la actividad inspeccionada.");
+      if (d.result !== "pendiente" || old?.result === "aprobado")
+        assert(
+          user.role === "admin",
+          "Solo administración/calidad puede dictaminar inspecciones.",
+          403,
+        );
+      assert(
+        task(d.taskId).data.status !== "liberado",
+        "Reabre la actividad antes de modificar sus inspecciones.",
+        409,
+      );
+      if (d.result === "rechazado")
+        assert(d.notes, "Describe el defecto y el retrabajo requerido.");
+    }
+    if (kind === "material" && d.taskId)
+      assert(
+        task(d.taskId).data.status !== "liberado",
+        "Reabre la actividad para modificar sus materiales.",
+        409,
+      );
+    if (
+      kind === "change" &&
+      (["aprobado", "implementado"].includes(d.status) ||
+        ["aprobado", "implementado"].includes(old?.status))
+    )
+      assert(
+        user.role === "admin",
+        "Solo administración puede aprobar o reabrir cambios de ingeniería.",
+        403,
+      );
+    for (const fid of [...(d.evidence || []), ...(d.files || [])]) {
+      const f = (
+        await db.query(
+          "SELECT kind FROM auteco_files WHERE id=$1 AND project_id=$2",
+          [fid, project.id],
+        )
+      ).rows[0];
+      assert(
+        f && f.kind !== "model",
+        "Archivo ajeno al proyecto o no permitido.",
+      );
+    }
+  }
+  router.get(
+    "/bootstrap",
+    wrap(async (req, res) => {
+      const projects = (
+        await pool.query(
+          "SELECT * FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC",
+        )
+      ).rows;
+      const records = (
+        await pool.query(
+          "SELECT id,project_id,kind,jsonb_build_object('status',data->'status','weight',data->'weight','stage',data->'stage','parentId',data->'parentId','end',data->'end','result',data->'result') AS data FROM auteco_records WHERE kind IN ('task','material','inspection')",
+        )
+      ).rows;
+      res.json({
+        user: {
+          id: req.user.id,
+          nombre: req.user.nombre,
+          role: req.user.role,
+          empresa: req.user.empresa,
+        },
+        canValidate: req.user.role === "admin",
+        canPublish: req.user.role === "admin",
+        stages: STAGES,
+        states: STATES,
+        projects: projects.map((p) => ({
+          ...p,
+          metrics: metrics(
+            p,
+            records.filter((r) => r.project_id === p.id),
+          ),
+        })),
+      });
+    }),
+  );
+  router.post(
+    "/projects",
+    wrap(async (req, res) => {
+      const result = await transaction(async (db) => {
+        const raw = { ...req.body };
+        const templateId = raw.templateId;
+        delete raw.templateId;
+        const source = templateId
+          ? await getProject(db, templateId, true)
+          : null;
+        const data = projectData(
+          raw,
+          source
+            ? {
+                stages: source.data.stages,
+                model: source.data.model || "",
+                specifications: source.data.specifications || "",
+              }
+            : {},
+        );
+        assert(
+          data.status === "activo",
+          "Un proyecto nuevo debe iniciar activo.",
+        );
+        assert(
+          !data.activeModelId,
+          "Publica el modelo después de crear el proyecto.",
+        );
+        const duplicate = await db.query(
+          "SELECT id FROM auteco_projects WHERE lower(data->>'unit')=lower($1)",
+          [data.unit],
+        );
+        assert(!duplicate.rows.length, "Ya existe esa unidad.", 409);
+        const p = (
+          await db.query(
+            "INSERT INTO auteco_projects(id,data,created_by) VALUES($1,$2,$3) RETURNING *",
+            [randomUUID(), JSON.stringify(data), req.user.id],
+          )
+        ).rows[0];
+        if (source) {
+          const sourceTasks = (await getRecords(db, source.id)).filter(
+            (r) => r.kind === "task" && r.data.status !== "cancelado",
+          );
+          const mapping = new Map(sourceTasks.map((r) => [r.id, randomUUID()]));
+          for (const r of sourceTasks) {
+            const d = {
+              ...r.data,
+              status: "pendiente",
+              start: "",
+              end: "",
+              owner: "",
+              personId: "",
+              evidence: [],
+              blockReason: "",
+              parentId: mapping.get(r.data.parentId) || "",
+              dependencies: r.data.dependencies
+                .map((id) => mapping.get(id))
+                .filter(Boolean),
+            };
+            await db.query(
+              "INSERT INTO auteco_records(id,project_id,kind,data,created_by) VALUES($1,$2,'task',$3,$4)",
+              [mapping.get(r.id), p.id, JSON.stringify(d), req.user.id],
+            );
+          }
+        }
+        await audit(
+          db,
+          req,
+          p.id,
+          null,
+          source ? "proyecto_desde_plantilla" : "proyecto_creado",
+          null,
+          data,
+        );
+        return p;
+      });
+      res.status(201).json(result);
+    }),
+  );
+  router.get(
+    "/projects/:id",
+    wrap(async (req, res) => {
+      const project = await getProject(pool, req.params.id);
+      const records = await getRecords(pool, project.id);
+      const files = (
+        await pool.query(
+          "SELECT id,project_id,name,mime,kind,label,notes,size,created_by,created_at FROM auteco_files WHERE project_id=$1 ORDER BY created_at DESC",
+          [project.id],
+        )
+      ).rows;
+      const history = (
+        await pool.query(
+          "SELECT id,record_id,actor_name,action,created_at,before_data,after_data FROM auteco_audit WHERE project_id=$1 ORDER BY id DESC LIMIT 100",
+          [project.id],
+        )
+      ).rows;
+      res.json({
+        project,
+        records,
+        files,
+        history,
+        metrics: metrics(project, records),
+      });
+    }),
+  );
+  router.patch(
+    "/projects/:id",
+    wrap(async (req, res) => {
+      res.json(
+        await transaction(async (db) => {
+          const p = await getProject(db, req.params.id, true);
+          assert(
+            req.body.version === p.version,
+            "Otro usuario modificó el proyecto. Actualiza antes de guardar.",
+            409,
+          );
+          const d = projectData(req.body.data, p.data);
+          const rows = await getRecords(db, p.id);
+          const duplicate = await db.query(
+            "SELECT id FROM auteco_projects WHERE lower(data->>'unit')=lower($1) AND id<>$2",
+            [d.unit, p.id],
+          );
+          assert(!duplicate.rows.length, "Ya existe esa unidad.", 409);
+          if (d.activeModelId !== p.data.activeModelId) {
+            assert(
+              req.user.role === "admin",
+              "Solo IT (administrador) publica versiones 3D.",
+              403,
+            );
+            assert(
+              (
+                await db.query(
+                  "SELECT id FROM auteco_files WHERE id=$1 AND project_id=$2 AND kind='model'",
+                  [d.activeModelId, p.id],
+                )
+              ).rows.length,
+              "Modelo inválido.",
+            );
+          }
+          if (JSON.stringify(d.stages) !== JSON.stringify(p.data.stages)) {
+            assert(
+              req.user.role === "admin",
+              "Solo administración configura las ponderaciones.",
+              403,
+            );
+            assert(
+              rows
+                .filter((r) => r.kind === "task")
+                .every((r) => d.stages.some((s) => s.id === r.data.stage)),
+              "No elimines etapas con actividades.",
+            );
+            assert(
+              !rows.some(
+                (r) => r.kind === "task" && r.data.status === "liberado",
+              ),
+              "Las ponderaciones se fijan antes de liberar actividades.",
+              409,
+            );
+          }
+          if (d.status === "liberado" || p.data.status === "liberado") {
+            assert(
+              req.user.role === "admin",
+              "Solo administración puede liberar o reabrir proyectos.",
+              403,
+            );
+            if (d.status === "liberado") {
+              const m = metrics({ ...p, data: d }, rows);
+              assert(
+                m.tasks > 0 &&
+                  m.validated === 100 &&
+                  rows
+                    .filter((r) => r.kind === "task")
+                    .every((r) =>
+                      ["liberado", "cancelado"].includes(r.data.status),
+                    ),
+                "La liberación requiere el 100% validado en todas las etapas.",
+                409,
+              );
+              assert(
+                !rows.some(
+                  (r) =>
+                    (r.kind === "inspection" && r.data.result !== "aprobado") ||
+                    (r.kind === "change" &&
+                      !["implementado", "rechazado"].includes(r.data.status)) ||
+                    (r.kind === "material" &&
+                      !["entregado", "cancelado"].includes(r.data.status)),
+                ),
+                "Resuelve inspecciones, cambios y solicitudes pendientes.",
+                409,
+              );
+            }
+          }
+          const saved = (
+            await db.query(
+              "UPDATE auteco_projects SET data=$2,version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
+              [p.id, JSON.stringify(d)],
+            )
+          ).rows[0];
+          await audit(db, req, p.id, null, "proyecto_actualizado", p.data, d);
+          return saved;
+        }),
+      );
+    }),
+  );
+  async function saveRecord(req, isNew) {
+    return transaction(async (db) => {
+      const current = isNew
+        ? null
+        : (
+            await db.query("SELECT * FROM auteco_records WHERE id=$1", [
+              req.params.id,
+            ])
+          ).rows[0];
+      if (!isNew) assert(current, "Registro no encontrado.", 404);
+      const p = await getProject(
+        db,
+        isNew ? req.params.id : current.project_id,
+        true,
+      );
+      assert(
+        !["liberado", "archivado"].includes(p.data.status),
+        "Reabre el proyecto antes de modificarlo.",
+        409,
+      );
+      const records = await getRecords(db, p.id);
+      const old = current ? records.find((r) => r.id === current.id) : null;
+      if (old)
+        assert(
+          req.body.version === old.version,
+          "Otro usuario modificó el registro. Actualiza antes de guardar.",
+          409,
+        );
+      const kind = old?.kind || req.body.kind,
+        id = old?.id || randomUUID();
+      const d = clean(kind, req.body.data, old?.data);
+      await validateRecord(db, p, records, kind, d, id, req.user, old?.data);
+      const saved = (
+        await db.query(
+          isNew
+            ? "INSERT INTO auteco_records(id,project_id,kind,data,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *"
+            : "UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
+          isNew
+            ? [id, p.id, kind, JSON.stringify(d), req.user.id]
+            : [id, JSON.stringify(d)],
+        )
+      ).rows[0];
+      await audit(
+        db,
+        req,
+        p.id,
+        id,
+        kind + (isNew ? "_creado" : "_actualizado"),
+        old?.data,
+        d,
+      );
+      if (kind === "inspection" && d.result === "rechazado") {
+        const t = records.find((r) => r.id === d.taskId);
+        const td = {
+          ...t.data,
+          status: "bloqueado",
+          blockReason: "Calidad: " + d.notes,
+        };
+        await db.query(
+          "UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1",
+          [t.id, JSON.stringify(td)],
+        );
+        await audit(db, req, p.id, t.id, "bloqueo_calidad", t.data, td);
+      }
+      await db.query(
+        "UPDATE auteco_projects SET updated_at=now() WHERE id=$1",
+        [p.id],
+      );
+      return saved;
+    });
+  }
+  router.post(
+    "/projects/:id/records",
+    wrap(async (req, res) => res.status(201).json(await saveRecord(req, true))),
+  );
+  router.patch(
+    "/records/:id",
+    wrap(async (req, res) => res.json(await saveRecord(req, false))),
+  );
+  router.post(
+    "/projects/:id/files",
+    wrap(async (req, res) => {
+      const kind = choice(req.body.kind, ["evidence", "document", "model"]);
+      if (kind === "model")
+        assert(
+          req.user.role === "admin",
+          "Solo IT (administrador) puede cargar versiones 3D.",
+          403,
+        );
+      const name = text(req.body.name, 180).replace(/[\/\\\r\n]/g, "_");
+      assert(name, "Nombre obligatorio.");
+      const label = text(req.body.label || name, 200),
+        notes = text(req.body.notes || "", 4000);
+      const maxBytes = (kind === "model" ? 24 : 8) * 1024 * 1024;
+      const b64 = req.body.base64;
+      assert(
+        typeof b64 === "string" &&
+          b64.length <= Math.ceil(maxBytes / 3) * 4 &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(b64),
+        "Archivo inválido o demasiado grande.",
+      );
+      const bytes = Buffer.from(b64, "base64");
+      assert(
+        bytes.length > 0 && bytes.length <= maxBytes,
+        "El archivo supera el límite permitido: 24 MB para modelos y 8 MB para documentos.",
+      );
+      let mime = "";
+      if (kind === "model") {
+        assert(
+          /\.html?$/i.test(name) &&
+            /<!doctype html|<html[\s>]/i.test(
+              bytes.subarray(0, 2048).toString("utf8"),
+            ),
+          "Carga un simulador HTML autónomo.",
+        );
+        mime = "text/html";
+      } else if (bytes.subarray(0, 5).toString() === "%PDF-")
+        mime = "application/pdf";
+      else if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+        mime = "image/jpeg";
+      else if (
+        bytes
+          .subarray(0, 8)
+          .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      )
+        mime = "image/png";
+      else if (
+        bytes.subarray(0, 4).toString() === "RIFF" &&
+        bytes.subarray(8, 12).toString() === "WEBP"
+      )
+        mime = "image/webp";
+      assert(
+        mime,
+        "Formatos permitidos: PDF, JPG, PNG y WEBP; HTML solo para versiones 3D.",
+      );
+      if (kind === "evidence")
+        assert(mime.startsWith("image/"), "Las evidencias deben ser imágenes.");
+      const saved = await transaction(async (db) => {
+        const p = await getProject(db, req.params.id, true);
+        assert(
+          !["liberado", "archivado"].includes(p.data.status),
+          "Reabre el proyecto para agregar archivos.",
+          409,
+        );
+        const quota = await db.query(
+          "SELECT COALESCE(SUM(size),0) AS size FROM auteco_files WHERE project_id=$1",
+          [p.id],
+        );
+        assert(
+          Number(quota.rows[0].size) + bytes.length <= 200 * 1024 * 1024,
+          "Este proyecto alcanzó 200 MB de archivos.",
+          413,
+        );
+        const f = (
+          await db.query(
+            "INSERT INTO auteco_files(id,project_id,name,mime,kind,label,notes,bytes,size,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,project_id,name,mime,kind,label,notes,size,created_at",
+            [
+              randomUUID(),
+              p.id,
+              name,
+              mime,
+              kind,
+              label,
+              notes,
+              bytes,
+              bytes.length,
+              req.user.id,
+            ],
+          )
+        ).rows[0];
+        await audit(db, req, p.id, f.id, "archivo_cargado", null, {
+          name,
+          kind,
+          label,
+          size: bytes.length,
+        });
+        return f;
+      });
+      res.status(201).json(saved);
+    }),
+  );
+  router.get(
+    "/files/:id",
+    wrap(async (req, res) => {
+      const f = (
+        await pool.query(
+          "SELECT f.* FROM auteco_files f JOIN auteco_projects p ON p.id=f.project_id WHERE f.id=$1 AND p.company='auteco'",
+          [req.params.id],
+        )
+      ).rows[0];
+      assert(f, "Archivo no encontrado.", 404);
+      res.set({
+        "Content-Type": f.mime,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+        "Content-Security-Policy":
+          "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline'; img-src data: blob: https:; connect-src https:; worker-src blob:",
+      });
+      res.send(Buffer.from(f.bytes));
+    }),
+  );
+  router.use((req, res) =>
+    res.status(404).json({ error: "Ruta AUTECO no encontrada." }),
+  );
+  router.use((e, req, res, next) => {
+    if (res.headersSent) return next(e);
+    if (e.code === "23505")
+      e = error(
+        409,
+        "Ya existe un registro con ese identificador. Actualiza la información.",
+      );
+    if (!e.status) console.error("[auteco]", e.message);
+    res.status(e.status || 500).json({
+      error: e.status
+        ? e.message
+        : "No se pudo guardar. Tus datos siguen en pantalla; intenta nuevamente.",
+    });
+  });
+  app.use("/api/auteco", router);
+  return { ready };
+}
+module.exports = {
+  register,
+  engineeringBoundary,
+  canAccess,
+  metrics,
+  clean,
+  STAGES,
+  SCHEMA,
+};

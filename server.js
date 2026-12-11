@@ -29,7 +29,7 @@ const TWILIO_TEMPLATE_SUPERVISOR_REPORTE = process.env.TWILIO_TEMPLATE_SUPERVISO
 const ROLE_SUPERVISOR_FLOTAS = 'supervisor_flotas';
 const SUPERVISOR_ROLES = ['supervisor', ROLE_SUPERVISOR_FLOTAS];
 const BOARD_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
-const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
+const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS,'ingenieria'];
 const FLEET_ALLOWED_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
 
 if (!DATABASE_URL) {
@@ -118,6 +118,20 @@ app.use('/api/public/report-qr', express.json({ limit: '5mb' }));
 app.use('/api/public/ac-report-qr', express.json({ limit: '5mb' }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// A signed engineering session stays inside AUTECO, including legacy public APIs.
+// Anonymous QR/report flows keep their existing behavior.
+app.use('/api', (req, res, next) => {
+  const header = String(req.headers.authorization || '');
+  let session;
+  try { session = jwt.verify(header.startsWith('Bearer ') ? header.slice(7) : '', JWT_SECRET); } catch { return next(); }
+  const route = req.originalUrl.split('?')[0];
+  if (session.role === 'ingenieria' && !route.startsWith('/api/auteco/') && route.replace(/\/$/, '') !== '/api/auth/me') {
+    return authRequired(req, res, next);
+  }
+  return next();
+});
+
 // Printed report labels keep their existing URLs; account access remains available explicitly.
 app.get(['/', '/index.html'], (req, res, next) => {
   const code = String(req.query.reportqr || '');
@@ -831,6 +845,8 @@ async function authRequired(req, res, next) {
     return respondDbError(res, error, 'No se pudo verificar el acceso. Intenta nuevamente.');
   }
   const accessPath = req.originalUrl.split('?')[0];
+  const autecoDenied = require('./modules/auteco').engineeringBoundary(req.user, accessPath);
+  if (autecoDenied) return res.status(403).json({ error: autecoDenied });
   if (req.user.role === 'supervisor_ac' && !accessPath.startsWith('/api/ac/') && accessPath !== '/api/auth/me') {
     return res.status(403).json({ error: 'Este usuario tiene acceso únicamente al portal de aire acondicionado.' });
   }
@@ -981,7 +997,7 @@ async function ensureUsersRoleConstraint() {
   await pool.query(`
     ALTER TABLE users
     ADD CONSTRAINT users_role_check
-    CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac'))
+    CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria'))
   `).catch(() => {});
 }
 
@@ -1004,7 +1020,7 @@ async function initDb() {
       nombre TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac')),
+      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria')),
       empresa TEXT,
       telefono TEXT,
       activo BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1375,6 +1391,7 @@ async function initDb() {
   `);
 
   await ensureUsersRoleConstraint();
+  await pool.query("INSERT INTO companies(id,nombre,activo) SELECT $1,'auteco',TRUE WHERE NOT EXISTS (SELECT 1 FROM companies WHERE lower(trim(nombre))='auteco') ON CONFLICT DO NOTHING", [cryptoRandomId()]);
 
   for (const name of DEFAULT_COMPANIES) {
     await pool.query(
@@ -1598,11 +1615,12 @@ app.get('/api/users', authRequired, requireRoles('admin'), async (_req, res) => 
 
 app.post('/api/users', authRequired, requireRoles('admin'), async (req, res) => {
   await ensureUsersRoleConstraint();
+  await pool.query("INSERT INTO companies(id,nombre,activo) SELECT $1,'auteco',TRUE WHERE NOT EXISTS (SELECT 1 FROM companies WHERE lower(trim(nombre))='auteco') ON CONFLICT DO NOTHING", [cryptoRandomId()]);
   const nombre = String(req.body.nombre || '').trim();
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const role = String(req.body.role || '').trim();
-  const empresa = String(req.body.empresa || '').trim();
+  const empresa = role === 'ingenieria' ? 'auteco' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !password || !ALL_MANAGED_ROLES.includes(role)) {
@@ -1629,6 +1647,7 @@ app.post('/api/users', authRequired, requireRoles('admin'), async (req, res) => 
 
 app.patch('/api/users/:id', authRequired, requireRoles('admin'), async (req, res) => {
   await ensureUsersRoleConstraint();
+  await pool.query("INSERT INTO companies(id,nombre,activo) SELECT $1,'auteco',TRUE WHERE NOT EXISTS (SELECT 1 FROM companies WHERE lower(trim(nombre))='auteco') ON CONFLICT DO NOTHING", [cryptoRandomId()]);
   const current = await pool.query('SELECT * FROM users WHERE id = $1 AND deleted_at IS NULL', [req.params.id]);
   if (!current.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
@@ -1637,7 +1656,7 @@ app.patch('/api/users/:id', authRequired, requireRoles('admin'), async (req, res
   const email = String(req.body.email || '').trim().toLowerCase();
   const role = String(req.body.role || '').trim();
   const password = String(req.body.password || '');
-  const empresa = String(req.body.empresa || '').trim();
+  const empresa = role === 'ingenieria' ? 'auteco' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !ALL_MANAGED_ROLES.includes(role)) {
@@ -4194,6 +4213,8 @@ app.patch('/api/cobranza/direct-sales/:id', authRequired, requireRoles('admin'),
   }
 });
 
+require('./modules/auteco').register(app, { pool, authRequired });
+
 // Additive AC modules initialize their tables lazily; public reporting uses separate scoped routes.
 const acRegistry = require('./modules/hispacold').register(app, { pool, authRequired });
 require('./modules/hispacold/guest').register(app, { pool, ensureOperations: acRegistry.ensureOperations, secret: JWT_SECRET, normalizeMxPhone });
@@ -4221,3 +4242,4 @@ initDb()
     console.error('No se pudo inicializar la base:', error);
     process.exit(1);
   });
+
