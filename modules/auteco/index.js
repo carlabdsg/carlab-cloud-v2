@@ -371,6 +371,9 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT NULL DEFAULT 'auteco' CHECK(company='auteco'), data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
 CREATE TABLE IF NOT EXISTS auteco_records(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),kind TEXT NOT NULL CHECK(kind IN ('task','material','person','inspection','change','log','document')),folio BIGSERIAL UNIQUE,data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_by TEXT;
+ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_name TEXT;
+ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS auteco_records_project ON auteco_records(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),name TEXT NOT NULL,mime TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('evidence','document','model')),label TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',bytes BYTEA NOT NULL,size INTEGER NOT NULL,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
@@ -686,7 +689,9 @@ function register(app, { pool, authRequired }) {
     if (!restricted(req)) return next();
     const safe =
       (req.method === "GET" &&
-        /^\/(bootstrap|projects\/[^/]+|files\/[^/]+)\/?$/.test(req.path)) ||
+        /^\/(bootstrap|projects\/[^/]+|files\/[^/]+|purchases\/[^/]+)\/?$/.test(
+          req.path,
+        )) ||
       (req.method === "PATCH" && /^\/records\/[^/]+\/?$/.test(req.path)) ||
       (req.method === "POST" && /^\/projects\/[^/]+\/files\/?$/.test(req.path));
     return safe
@@ -1022,7 +1027,8 @@ function register(app, { pool, authRequired }) {
             ])
           ).rows[0];
       if (!isNew) assert(current, "Registro no encontrado.", 404);
-      if (restricted(req)) assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
+      if (restricted(req))
+        assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
       const p = await getProject(
         db,
         isNew ? req.params.id : current.project_id,
@@ -1068,6 +1074,27 @@ function register(app, { pool, authRequired }) {
       const d = clean(kind, req.body.data, old?.data);
       if (kind === "task" && d.status === "bloqueado" && !d.blockOwner)
         d.blockOwner = "Producción";
+      let invalidateApproval = false;
+      if (kind === "material") {
+        if (d.status === "autorizado" && old?.data.status !== "autorizado")
+          throw error(400, "Guarda la solicitud y usa Aprobar para Compras.");
+        const signedFields = [
+          "title",
+          "taskId",
+          "category",
+          "quantity",
+          "unit",
+          "needed",
+          "notes",
+          "critical",
+        ];
+        invalidateApproval =
+          !!old?.approved_at &&
+          (d.status === "cancelado" ||
+            signedFields.some((k) => (d[k] ?? "") !== (old.data[k] ?? "")));
+        if (invalidateApproval && d.status === "autorizado")
+          d.status = "solicitado";
+      }
       await validateRecord(db, p, records, kind, d, id, req.user, old?.data);
       if (req.body.supply) {
         assert(
@@ -1091,6 +1118,21 @@ function register(app, { pool, authRequired }) {
         await audit(db, req, p.id, mid, "solicitud_por_bloqueo", null, supply);
       }
 
+      if (invalidateApproval) {
+        await db.query(
+          "UPDATE auteco_records SET approved_by=NULL,approved_name=NULL,approved_at=NULL WHERE id=$1",
+          [id],
+        );
+        await audit(
+          db,
+          req,
+          p.id,
+          id,
+          "aprobacion_compras_invalidada",
+          { aprobador: old.approved_name, fecha: old.approved_at },
+          null,
+        );
+      }
       const saved = (
         await db.query(
           isNew
@@ -1130,6 +1172,84 @@ function register(app, { pool, authRequired }) {
       return saved;
     });
   }
+  // The paper copy is built from persisted data, including historical creator names.
+  router.get(
+    "/purchases/:id",
+    wrap(async (req, res) => {
+      const result = await pool.query(
+        `SELECT m.id,m.folio,m.version,m.data,m.created_at,m.approved_name,m.approved_at,
+      p.data->>'unit' AS unit,p.data->>'title' AS project,t.data->>'title' AS task,
+      COALESCE((SELECT a.actor_name FROM auteco_audit a WHERE a.project_id=m.project_id AND a.record_id=m.id AND a.action IN ('material_creado','solicitud_por_bloqueo') ORDER BY a.id LIMIT 1),u.nombre) AS requester
+      FROM auteco_records m JOIN auteco_projects p ON p.id=m.project_id
+      LEFT JOIN auteco_records t ON t.id=m.data->>'taskId' AND t.project_id=m.project_id AND t.kind='task'
+      LEFT JOIN users u ON u.id=m.created_by
+      WHERE m.id=$1 AND m.kind='material' AND p.company='auteco'
+      AND ($2::boolean=false OR (t.data->>'technicianId'=$3 AND p.data->>'status'<>'archivado'))`,
+        [req.params.id, restricted(req), req.user.id],
+      );
+      assert(result.rows[0], "Solicitud no disponible.", 404);
+      res.json(result.rows[0]);
+    }),
+  );
+  router.post(
+    "/purchases/:id/approve",
+    wrap(async (req, res) => {
+      assert(
+        req.user.role === "admin",
+        "Solo Admin puede aprobar para Compras.",
+        403,
+      );
+      res.json(
+        await transaction(async (db) => {
+          const entry = (
+            await db.query(
+              "SELECT project_id FROM auteco_records WHERE id=$1 AND kind='material'",
+              [req.params.id],
+            )
+          ).rows[0];
+          assert(entry, "Solicitud no encontrada.", 404);
+          const p = await getProject(db, entry.project_id, true);
+          const r = (
+            await db.query(
+              "SELECT * FROM auteco_records WHERE id=$1 FOR UPDATE",
+              [req.params.id],
+            )
+          ).rows[0];
+          assert(
+            !["archivado", "liberado"].includes(p.data.status) &&
+              r.data.status !== "cancelado",
+            "Solicitud cerrada o cancelada.",
+            409,
+          );
+          assert(
+            req.body.version === r.version,
+            "La solicitud cambió. Actualiza antes de aprobar.",
+            409,
+          );
+          if (r.approved_at) return r;
+          const state =
+            r.data.status === "solicitado" ? "autorizado" : r.data.status;
+          const updated = (
+            await db.query(
+              "UPDATE auteco_records SET approved_by=$2,approved_name=$3,approved_at=now(),data=$4,version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
+              [
+                r.id,
+                req.user.id,
+                req.user.nombre || req.user.email,
+                JSON.stringify({ ...r.data, status: state }),
+              ],
+            )
+          ).rows[0];
+          await audit(db, req, p.id, r.id, "aprobacion_compras", null, {
+            folio: r.folio,
+            fecha: updated.approved_at,
+            solicitud: updated.data,
+          });
+          return updated;
+        }),
+      );
+    }),
+  );
   router.post(
     "/projects/:id/records",
     wrap(async (req, res) => res.status(201).json(await saveRecord(req, true))),

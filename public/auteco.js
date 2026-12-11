@@ -401,6 +401,13 @@
               m.data.quantity +
               " " +
               esc(m.data.unit) +
+              " " +
+              btn(
+                "PDF para Compras",
+                "purchase-pdf",
+                'data-id="' + m.id + '"',
+                "small",
+              ) +
               "</p>",
           )
           .join("") || "<p>Sin solicitudes.</p>"
@@ -673,20 +680,171 @@
         .join("")}</div>`
     );
   }
+  function purchaseStamp(value) {
+    if (!value) return "Sin registro";
+    return new Intl.DateTimeFormat("es-MX", {
+      timeZone: "America/Mazatlan",
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(new Date(value));
+  }
+  function purchasePDF(record) {
+    const doc = new window.jspdf.jsPDF({ unit: "mm", format: "letter" }),
+      width = doc.internal.pageSize.getWidth(),
+      left = 17;
+    const d = record.data,
+      folio = "MAT-" + String(record.folio).padStart(4, "0");
+    const ink = [34, 39, 48],
+      muted = [87, 94, 101];
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    doc.setTextColor(...ink);
+    doc.text("CARLAB  /  AUTECO", left, 19);
+    doc.setFontSize(12);
+    doc.text(folio, width - left, 19, { align: "right" });
+    doc.setDrawColor(198, 202, 207);
+    doc.line(left, 24, width - left, 24);
+    doc.setFontSize(22);
+    doc.text("Solicitud de material", left, 38);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(10);
+    doc.text("Departamento de Compras", left, 45);
+    let y = 56;
+    function group(title, rows) {
+      if (y > 224) {
+        doc.addPage();
+        y = 20;
+      }
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10);
+      doc.setTextColor(...ink);
+      doc.text(title, left, y);
+      doc.autoTable({
+        startY: y + 3,
+        theme: "plain",
+        margin: { left, right: left, top: 15, bottom: 19 },
+        body: rows,
+        columnStyles: {
+          0: { cellWidth: 48, fontStyle: "bold", textColor: muted },
+        },
+        styles: {
+          fontSize: 10,
+          textColor: ink,
+          cellPadding: { top: 2.4, bottom: 2.4, left: 2, right: 2 },
+          overflow: "linebreak",
+        },
+        alternateRowStyles: { fillColor: [247, 248, 249] },
+      });
+      y = doc.lastAutoTable.finalY + 11;
+    }
+    group("Destino y suministro", [
+      [
+        "Proyecto / unidad",
+        [record.project, record.unit].filter(Boolean).join(" / "),
+      ],
+      ["Actividad", record.task || "General de la unidad"],
+      ["Material o equipo", d.title],
+      ["Cantidad solicitada", d.quantity + " " + (d.unit || "")],
+      ["Fecha requerida", d.needed || "Sin fecha indicada"],
+      ["Especificaciones", d.notes || "Sin observaciones."],
+    ]);
+    const approved = !!record.approved_at && d.status !== "cancelado";
+    group("Registro de la solicitud", [
+      ["Solicitó", record.requester || "Sin nombre registrado"],
+      ["Fecha y hora de solicitud", purchaseStamp(record.created_at)],
+      [
+        "Aprobación para Compras",
+        d.status === "cancelado"
+          ? "Cancelada"
+          : approved
+            ? "Aprobada"
+            : "Pendiente de aprobación registrada",
+      ],
+      ["Aprobó", approved ? record.approved_name : "—"],
+      [
+        "Fecha y hora de aprobación",
+        approved ? purchaseStamp(record.approved_at) : "—",
+      ],
+    ]);
+    if (y > 238) {
+      doc.addPage();
+      y = 25;
+    }
+    doc.setDrawColor(150);
+    doc.line(left, y + 9, 105, y + 9);
+    doc.line(119, y + 9, width - left, y + 9);
+    doc.setTextColor(...muted);
+    doc.setFontSize(9);
+    doc.setFont("helvetica", "normal");
+    doc.text("Recibió en Compras · nombre y firma", left, y + 15);
+    doc.text("Fecha y hora de recepción", 119, y + 15);
+    const pages = doc.internal.getNumberOfPages();
+    for (let i = 1; i <= pages; i++) {
+      doc.setPage(i);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      doc.setTextColor(...muted);
+      doc.text(
+        "AUTECO  /  " + folio + "   ·   Hora local de Culiacán",
+        left,
+        269,
+      );
+      doc.text(i + " / " + pages, width - left, 269, { align: "right" });
+    }
+    doc.save("AUTECO_Solicitud_Compras_" + folio + ".pdf");
+  }
+  async function purchaseAction(action, id) {
+    const receipt = await api("/purchases/" + id);
+    if (action === "purchase-pdf") {
+      purchasePDF(receipt);
+      return;
+    }
+    dialog(
+      "Aprobar solicitud para Compras",
+      formWrap(
+        '<div class="field full"><strong>' +
+          esc(receipt.data.title) +
+          "</strong><p>" +
+          esc(receipt.data.quantity) +
+          " " +
+          esc(receipt.data.unit) +
+          " · " +
+          esc(receipt.unit) +
+          "</p><p>Solicitó " +
+          esc(receipt.requester || "Sin registro") +
+          " el " +
+          esc(purchaseStamp(receipt.created_at)) +
+          ". Al confirmar quedarán registrados tu nombre y la hora de aprobación.</p></div>",
+      ).replace(
+        'class="primary">Guardar',
+        'class="primary">Confirmar aprobación',
+      ),
+      async () =>
+        api("/purchases/" + id + "/approve", {
+          method: "POST",
+          body: { version: receipt.version },
+        }),
+    );
+  }
+
   function material() {
     const list = records("material");
     return (
       heading(
         "Materiales, herramientas y equipos",
         "Solicitudes vinculadas con el trabajo. Recepción y entrega por cantidades.",
-        btn("Exportar PDF", "pdf") +
+        btn("Resumen PDF", "pdf") +
           btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
       ) +
       (list.length
         ? `<div class="ticket-grid">${list
             .map((r) => {
               const d = r.data;
-              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<footer>${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
+              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small")}${S.boot.user.role === "admin" && !r.approved_at && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
             })
             .join("")}</div>`
         : noData(
@@ -932,6 +1090,14 @@
     if (!el.open) el.showModal();
     const form = $("#editForm");
     if (form) {
+      form.addEventListener(
+        "invalid",
+        (event) => {
+          const section = event.target.closest("details");
+          if (section) section.open = true;
+        },
+        true,
+      );
       form.addEventListener("input", () => (form.dataset.dirty = "true"));
       form.addEventListener("change", () => (form.dataset.dirty = "true"));
       form.addEventListener("submit", async (e) => {
@@ -989,6 +1155,163 @@
       }</div><label class="field full">Agregar ${kind === "document" ? "documentos o fotos" : "fotografías"}<input name="uploads" type="file" multiple accept="${kind === "document" ? ".pdf," : ""}image/jpeg,image/png,image/webp"><span class="upload-note">Máximo 8 MB por archivo. Las fotos se ajustan a 1,600 px antes de guardar.</span></label>`
     );
   }
+  const taskSuggestions = [
+    ["Pintura estructural", "04"],
+    ["Laminado exterior", "05"],
+    ["Ajuste de puerta", "06"],
+    ["Canalización eléctrica", "07"],
+  ];
+  function taskFields(d, r) {
+    const technicians = (S.boot.technicians || []).map((u) => [u.id, u.nombre]);
+    if (d.technicianId && !technicians.some(([id]) => id === d.technicianId))
+      technicians.push([d.technicianId, "Cuenta asignada anteriormente"]);
+    const group = (title, contents, open = false) =>
+      `<details class="task-fold" ${open ? "open" : ""}><summary>${title}</summary><div class="form-grid">${contents}</div></details>`;
+    const dates =
+      field("start", "Inicio", d.start, { type: "date" }) +
+      field("end", "Fecha objetivo", d.end, { type: "date" });
+    const suggestions = r
+      ? ""
+      : '<div class="task-shortcuts"><span>Actividades frecuentes</span>' +
+        taskSuggestions
+          .map(([title], i) =>
+            btn(title, "task-template", 'data-idx="' + i + '"', "small"),
+          )
+          .join("") +
+        "</div>";
+    const basics =
+      suggestions +
+      field("title", "Actividad", d.title, { required: true, full: true }) +
+      field("stage", "Etapa", d.stage || stages()[0]?.id, {
+        items: stages().map((s) => [s.id, s.name]),
+      }) +
+      field("technicianId", "Técnico asignado", d.technicianId, {
+        items: [["", "Asignar después"], ...technicians],
+      }) +
+      dates +
+      '<div class="task-shortcuts"><span>Programar</span>' +
+      btn("Hoy", "task-date", 'data-days="0"', "small") +
+      btn("Mañana", "task-date", 'data-days="1"', "small") +
+      "</div>";
+    const stateControl = field("status", "Estado", d.status || "pendiente", {
+      items: S.boot.states.filter(
+        (s) =>
+          s !== "liberado" || S.boot.canValidate || d.status === "liberado",
+      ),
+    });
+    const assignments =
+      field("priority", "Prioridad", d.priority || "normal", {
+        items: ["normal", "alta", "urgente"],
+      }) +
+      stateControl +
+      field("personId", "Personal del proyecto", d.personId, {
+        items: [
+          ["", "Sin asignar"],
+          ...records("person")
+            .filter((p) => p.data.status === "activo" || p.id === d.personId)
+            .map((p) => [p.id, p.data.title]),
+        ],
+      }) +
+      field("owner", "Cuadrilla o responsable adicional", d.owner) +
+      field("hours", "Horas estimadas", d.hours ?? 0, {
+        type: "number",
+        min: 0,
+      }) +
+      field("weight", "Peso en la etapa", d.weight ?? 1, {
+        type: "number",
+        min: 0.01,
+      }) +
+      field("blockOwner", "Quién atiende el bloqueo", d.blockOwner) +
+      field("blockReason", "Motivo del bloqueo", d.blockReason);
+    const dependencies = records("task").filter(
+      (t) =>
+        t.id !== r?.id &&
+        (t.data.status !== "cancelado" ||
+          (d.dependencies || []).includes(t.id)),
+    );
+    const links =
+      field("parentId", "Actividad principal", d.parentId, {
+        items: taskOptions().filter(([id]) => id !== r?.id),
+        full: true,
+      }) +
+      '<div class="field full">Actividades previas<div class="checks">' +
+      (dependencies
+        .map(
+          (t) =>
+            '<label><input type="checkbox" name="dependencies" value="' +
+            esc(t.id) +
+            '" ' +
+            ((d.dependencies || []).includes(t.id) ? "checked" : "") +
+            ">" +
+            esc(t.data.title) +
+            "</label>",
+        )
+        .join("") || "<small>Sin actividades previas disponibles.</small>") +
+      "</div></div>" +
+      check(
+        "qualityRequired",
+        "Requiere inspección aprobada",
+        d.qualityRequired !== false,
+      );
+    return (
+      basics +
+      group(
+        "Instrucciones y equipo",
+        field(
+          "instructions",
+          "Trabajo y criterio de aceptación",
+          d.instructions,
+          { type: "textarea", full: true },
+        ) +
+          field("equipment", "Equipo y herramientas", d.equipment, {
+            type: "textarea",
+            full: true,
+          }),
+      ) +
+      group(
+        "Responsables y seguimiento",
+        assignments,
+        d.status === "bloqueado",
+      ) +
+      group("Dependencias y calidad", links) +
+      group(
+        "Fotos y evidencias" +
+          (d.evidence?.length ? " (" + d.evidence.length + ")" : ""),
+        filesField(r, "task"),
+      )
+    );
+  }
+  function applyTaskShortcut(button) {
+    const form = $("#editForm");
+    if (!form) return;
+    if (button.dataset.action === "task-template") {
+      const [title, stage] = taskSuggestions[Number(button.dataset.idx)];
+      if (
+        form.elements.title.value &&
+        form.elements.title.value !== title &&
+        !confirm("¿Reemplazar el nombre de esta actividad?")
+      )
+        return;
+      form.elements.title.value = title;
+      if ([...form.elements.stage.options].some((o) => o.value === stage))
+        form.elements.stage.value = stage;
+      form.elements.technicianId.focus();
+    } else {
+      const day = new Date(today() + "T12:00:00Z");
+      day.setUTCDate(day.getUTCDate() + Number(button.dataset.days));
+      const previous = form.elements.start.value,
+        date = day.toISOString().slice(0, 10);
+      form.elements.start.value = date;
+      if (
+        !form.elements.end.value ||
+        form.elements.end.value === previous ||
+        form.elements.end.value < date
+      )
+        form.elements.end.value = date;
+    }
+    form.dataset.dirty = "true";
+  }
+
   function editRecord(kind, r = null, preset = {}) {
     const d = { ...r?.data, ...preset };
     let fields = field(
@@ -997,84 +1320,7 @@
       d.title,
       { required: true, full: true },
     );
-    if (kind === "task")
-      fields +=
-        field("stage", "Etapa", d.stage || stages()[0]?.id, {
-          items: stages().map((s) => [s.id, s.name]),
-        }) +
-        field("status", "Estado", d.status || "pendiente", {
-          items: S.boot.states.filter(
-            (s) => s !== "liberado" || S.boot.canValidate,
-          ),
-        }) +
-        field("technicianId", "Cuenta técnica · Mi jornada", d.technicianId, {
-          items: [
-            ["", "Seleccionar cuenta"],
-            ...(S.boot.technicians || []).map((u) => [u.id, u.nombre]),
-          ],
-          full: true,
-        }) +
-        field(
-          "blockOwner",
-          "Responsable de resolver el bloqueo",
-          d.blockOwner || "",
-        ) +
-        field("personId", "Personal asignado", d.personId, {
-          items: [
-            ["", "Sin asignar"],
-            ...records("person")
-              .filter((p) => p.data.status === "activo")
-              .map((p) => [p.id, p.data.title]),
-          ],
-        }) +
-        field("owner", "Responsable / cuadrilla", d.owner) +
-        field("start", "Inicio programado", d.start, { type: "date" }) +
-        field("end", "Terminación objetivo", d.end, { type: "date" }) +
-        field("priority", "Prioridad", d.priority || "normal", {
-          items: ["normal", "alta", "urgente"],
-        }) +
-        field("hours", "Horas estimadas", d.hours ?? 0, {
-          type: "number",
-          min: 0,
-        }) +
-        field("weight", "Peso dentro de la etapa", d.weight ?? 1, {
-          type: "number",
-          min: 0.01,
-          hint: "Ponderación relativa a las otras actividades de esta etapa.",
-        }) +
-        field("parentId", "Actividad principal (opcional)", d.parentId, {
-          items: taskOptions().filter(([id]) => id !== r?.id),
-        }) +
-        section("Condiciones para ejecutar") +
-        `<div class="field full">Actividades previas que deben estar liberadas<div class="checks">${
-          records("task")
-            .filter((t) => t.id !== r?.id && t.data.status !== "cancelado")
-            .map(
-              (t) =>
-                `<label><input type="checkbox" name="dependencies" value="${t.id}" ${(d.dependencies || []).includes(t.id) ? "checked" : ""}>${esc(t.data.title)}</label>`,
-            )
-            .join("") ||
-          "<small>Las dependencias aparecerán al crear más actividades.</small>"
-        }</div></div>` +
-        check(
-          "qualityRequired",
-          "Requiere inspección de calidad aprobada",
-          d.qualityRequired !== false,
-        ) +
-        field(
-          "instructions",
-          "Instrucciones y criterio de aceptación",
-          d.instructions,
-          { type: "textarea", full: true },
-        ) +
-        field("equipment", "Equipo / herramientas requeridas", d.equipment, {
-          type: "textarea",
-          full: true,
-        }) +
-        field("blockReason", "Motivo de bloqueo", d.blockReason, {
-          full: true,
-        }) +
-        filesField(r, kind);
+    if (kind === "task") fields = taskFields(d, r);
     if (kind === "material")
       fields +=
         field("taskId", "Actividad vinculada", d.taskId, {
@@ -1094,7 +1340,7 @@
         field("status", "Estado", d.status || "solicitado", {
           items: [
             "solicitado",
-            "autorizado",
+            ...(d.status === "autorizado" ? ["autorizado"] : []),
             "en_adquisicion",
             "parcial",
             "entregado",
@@ -1681,6 +1927,14 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a === "task-date" || a === "task-template") {
+        applyTaskShortcut(b);
+        return;
+      }
+      if (a === "purchase-pdf" || a === "purchase-approve") {
+        await purchaseAction(a, b.dataset.id);
+        return;
+      }
       if (a.startsWith("floor-")) {
         await floorAction(a, b);
         return;

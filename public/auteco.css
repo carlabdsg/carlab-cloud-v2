@@ -1373,3 +1373,53 @@ body.modal-open {
     min-height: 40px;
   }
 }
+
+.task-fold,
+.task-shortcuts {
+  grid-column: 1/-1;
+}
+.task-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.task-shortcuts span,
+.purchase-signoff {
+  font-size: 11px;
+  color: var(--muted);
+}
+.task-shortcuts .small {
+  font-weight: 500;
+  background: #fafafb;
+  border-color: var(--line);
+  color: var(--ink);
+}
+.task-fold {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: white;
+  min-width: 0;
+}
+.task-fold summary {
+  padding: 13px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.task-fold[open] summary {
+  border-bottom: 1px solid var(--line);
+}
+.task-fold > .form-grid {
+  padding: 16px;
+}
+.task-fold .section-label {
+  padding-top: 0;
+}
+.purchase-signoff {
+  line-height: 1.5;
+}
+.task-shortcuts button:focus-visible,
+.task-fold summary:focus-visible {
+  outline: 2px solid var(--accent);
+}
