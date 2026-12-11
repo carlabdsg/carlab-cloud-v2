@@ -2,6 +2,7 @@
 const express = require("express");
 const { randomUUID } = require("crypto");
 
+const plant = require("./plant");
 const STAGES = [
   "Ingeniería y diseño",
   "Preparación de chasis",
@@ -75,6 +76,8 @@ const FIELDS = {
     "status",
     "needed",
     "critical",
+    "kit",
+    "promised",
     "notes",
   ],
   person: ["title", "area", "capacity", "status", "notes"],
@@ -227,7 +230,7 @@ function clean(kind, raw, old = {}) {
   for (const key of Object.keys(out)) {
     if (["dependencies", "evidence", "files"].includes(key))
       out[key] = ids(out[key]);
-    else if (["qualityRequired", "critical"].includes(key))
+    else if (["qualityRequired", "critical", "kit"].includes(key))
       assert(typeof out[key] === "boolean", "Valor lógico inválido.");
     else if (
       [
@@ -244,7 +247,7 @@ function clean(kind, raw, old = {}) {
         ["weight", "quantity", "capacity"].includes(key) ? 0.01 : 0,
         100000,
       );
-    else if (["start", "end", "needed", "date"].includes(key))
+    else if (["start", "end", "needed", "date", "promised"].includes(key))
       out[key] = date(out[key]);
     else
       out[key] = text(
@@ -376,6 +379,7 @@ ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_name TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS auteco_records_project ON auteco_records(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),name TEXT NOT NULL,mime TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('evidence','document','model')),label TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',bytes BYTEA NOT NULL,size INTEGER NOT NULL,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE auteco_files ADD COLUMN IF NOT EXISTS revision_task TEXT REFERENCES auteco_records(id);
 CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
@@ -385,7 +389,7 @@ function register(app, { pool, authRequired }) {
   let readyPromise;
   function ready() {
     if (!readyPromise)
-      readyPromise = pool.query(SCHEMA).catch((e) => {
+      readyPromise = pool.query(SCHEMA + plant.schema).catch((e) => {
         readyPromise = null;
         throw e;
       });
@@ -559,8 +563,9 @@ function register(app, { pool, authRequired }) {
             (r) =>
               r.kind === "material" &&
               r.data.taskId === id &&
-              r.data.critical &&
-              !["entregado", "cancelado"].includes(r.data.status),
+              r.data.status !== "cancelado" &&
+              ((r.data.critical && r.data.status !== "entregado") ||
+                (r.data.kit && r.data.delivered < r.data.quantity)),
           ),
           "Hay materiales críticos pendientes para esta actividad.",
           409,
@@ -568,7 +573,23 @@ function register(app, { pool, authRequired }) {
       }
       if (d.status === "bloqueado")
         assert(d.blockReason, "Describe el motivo del bloqueo.");
+      if (old && d.instructions !== old.instructions) {
+        const revision = await db.query(
+          "SELECT 1 FROM auteco_revision_targets WHERE task=$1 LIMIT 1",
+          [id],
+        );
+        assert(
+          !revision.rows.length,
+          "Propón una revisión para cambiar esta instrucción aprobada.",
+          409,
+        );
+      }
       if (d.status === "liberado") {
+        assert(
+          !(await plant.outstanding(db, project.id, id)),
+          "Completa el pasaporte y verifica las revisiones de esta actividad.",
+          409,
+        );
         assert(
           user.role === "admin",
           "Solo administración/calidad puede liberar actividades.",
@@ -589,7 +610,13 @@ function register(app, { pool, authRequired }) {
         );
         if (d.qualityRequired)
           assert(
-            checks.length > 0,
+            checks.length > 0 ||
+              (
+                await db.query(
+                  "SELECT id FROM auteco_checks WHERE project=$1 AND task=$2 LIMIT 1",
+                  [project.id, id],
+                )
+              ).rows.length > 0,
             "Registra al menos una inspección aprobada.",
             409,
           );
@@ -652,6 +679,8 @@ function register(app, { pool, authRequired }) {
       if (d.result === "rechazado")
         assert(d.notes, "Describe el defecto y el retrabajo requerido.");
     }
+    if (kind === "material" && d.kit)
+      assert(d.taskId, "Vincula la pieza del kit a una actividad.");
     if (kind === "material" && d.taskId)
       assert(
         task(d.taskId).data.status !== "liberado",
@@ -688,6 +717,11 @@ function register(app, { pool, authRequired }) {
   router.use((req, res, next) => {
     if (!restricted(req)) return next();
     const safe =
+      (req.method === "GET" && req.path === "/plant-pulse") ||
+      (req.method === "GET" &&
+        /^\/plant\/[^/]+\/(state|reference\/[^/]+)$/.test(req.path)) ||
+      (req.method === "POST" &&
+        /^\/plant\/[^/]+\/(propose|verify|fix)$/.test(req.path)) ||
       (req.method === "GET" &&
         /^\/(bootstrap|projects\/[^/]+|files\/[^/]+|purchases\/[^/]+)\/?$/.test(
           req.path,
@@ -979,6 +1013,11 @@ function register(app, { pool, authRequired }) {
               403,
             );
             if (d.status === "liberado") {
+              assert(
+                !(await plant.outstanding(db, p.id)),
+                "Hay pruebas o revisiones de ingeniería pendientes.",
+                409,
+              );
               const m = metrics({ ...p, data: d }, rows);
               assert(
                 m.tasks > 0 &&
@@ -1115,9 +1154,20 @@ function register(app, { pool, authRequired }) {
           "INSERT INTO auteco_records(id,project_id,kind,data,created_by) VALUES($1,$2,'material',$3,$4)",
           [mid, p.id, JSON.stringify(supply), req.user.id],
         );
+        await db.query(
+          "INSERT INTO auteco_supply_blocks(task,material) VALUES($1,$2) ON CONFLICT(task) DO UPDATE SET material=excluded.material",
+          [id, mid],
+        );
         await audit(db, req, p.id, mid, "solicitud_por_bloqueo", null, supply);
       }
 
+      if (
+        kind === "task" &&
+        old &&
+        !req.body.supply &&
+        (d.status !== "bloqueado" || d.blockReason !== old.data.blockReason)
+      )
+        await db.query("DELETE FROM auteco_supply_blocks WHERE task=$1", [id]);
       if (invalidateApproval) {
         await db.query(
           "UPDATE auteco_records SET approved_by=NULL,approved_name=NULL,approved_at=NULL WHERE id=$1",
@@ -1330,6 +1380,8 @@ function register(app, { pool, authRequired }) {
           409,
         );
         let photoTask;
+        const revisionPhoto =
+          req.body.purpose === "revision" && kind === "evidence";
         if (restricted(req)) {
           photoTask = (
             await db.query(
@@ -1339,14 +1391,15 @@ function register(app, { pool, authRequired }) {
           ).rows[0];
           assert(mine(photoTask, req), "Actividad no asignada.", 403);
           assert(
-            !["cancelado", "liberado", "inspeccion"].includes(
-              photoTask.data.status,
-            ),
+            (revisionPhoto && photoTask.data.status !== "cancelado") ||
+              !["cancelado", "liberado", "inspeccion"].includes(
+                photoTask.data.status,
+              ),
             "Esta tarea ya está cerrada o en revisión.",
             409,
           );
           assert(
-            (photoTask.data.evidence || []).length < 100,
+            revisionPhoto || (photoTask.data.evidence || []).length < 100,
             "Máximo 100 fotos por tarea.",
           );
         }
@@ -1376,7 +1429,12 @@ function register(app, { pool, authRequired }) {
             ],
           )
         ).rows[0];
-        if (photoTask) {
+        if (photoTask && revisionPhoto)
+          await db.query(
+            "UPDATE auteco_files SET revision_task=$2 WHERE id=$1",
+            [f.id, photoTask.id],
+          );
+        if (photoTask && !revisionPhoto) {
           const d = {
             ...photoTask.data,
             evidence: [...(photoTask.data.evidence || []), f.id],
@@ -1418,8 +1476,8 @@ function register(app, { pool, authRequired }) {
       assert(f, "Archivo no encontrado.", 404);
       if (restricted(req)) {
         const authorized = await pool.query(
-          `SELECT 1 FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE p.id=$1 AND p.data->>'status'<>'archivado' AND r.kind='task' AND r.data->>'technicianId'=$2 AND ((r.data->'evidence') ? $3 OR p.data->>'activeModelId'=$3) LIMIT 1`,
-          [f.project_id, req.user.id, f.id],
+          `SELECT 1 FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE p.id=$1 AND p.data->>'status'<>'archivado' AND r.kind='task' AND r.data->>'technicianId'=$2 AND ((r.data->'evidence') ? $3 OR p.data->>'activeModelId'=$3 OR r.id=$4) LIMIT 1`,
+          [f.project_id, req.user.id, f.id, f.revision_task || null],
         );
         assert(authorized.rows.length, "Archivo no asignado.", 403);
       }
@@ -1433,6 +1491,21 @@ function register(app, { pool, authRequired }) {
       res.send(Buffer.from(f.bytes));
     }),
   );
+  plant.registerPlant(router, {
+    pool,
+    wrap,
+    assert,
+    date,
+    text,
+    number,
+    ids,
+    getProject,
+    getRecords,
+    transaction,
+    audit,
+    projectData,
+    clean,
+  });
   router.use((req, res) =>
     res.status(404).json({ error: "Ruta AUTECO no encontrada." }),
   );

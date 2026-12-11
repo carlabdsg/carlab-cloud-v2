@@ -1423,3 +1423,102 @@ body.modal-open {
 .task-fold summary:focus-visible {
   outline: 2px solid var(--accent);
 }
+
+.plant-tabs {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin: 0 0 1.1rem;
+}
+.plant-tabs .active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: white;
+}
+.plant-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.plant-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 16px;
+}
+.plant-card h3 {
+  margin: 4px 0 6px;
+}
+.plant-card p {
+  margin: 4px 0;
+}
+.plant-detail {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.plant-detail summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.plant-detail[open] > summary {
+  margin-bottom: 8px;
+}
+.plant-empty {
+  padding: 18px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.plant-kit {
+  display: grid;
+  gap: 4px;
+  border-left: 2px solid var(--accent);
+  padding: 4px 10px;
+  margin: 8px 0;
+  font-size: 0.9rem;
+}
+.plant-part {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.plant-part:last-child {
+  border: 0;
+}
+.plant-qr {
+  max-width: 280px;
+  margin: auto;
+}
+.plant-qr svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.plant-login {
+  max-width: 350px;
+  text-align: left;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  padding: 24px;
+  border-radius: 12px;
+}
+.plant-login h1 {
+  margin-top: 15px;
+}
+.plant-login label {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+}
+.plant-login input {
+  max-width: 100%;
+  width: 100%;
+}
+.form-grid > .plant-detail,
+.form-grid > .checks,
+.form-grid > p {
+  grid-column: 1/-1;
+}

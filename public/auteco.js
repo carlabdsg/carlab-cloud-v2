@@ -63,6 +63,7 @@
   };
   const NAV = [
     ["floor", "◉", "Hoy en planta"],
+    ["plant", "▦", "Operación de planta"],
     ["overview", "◈", "Centro de mando"],
     ["projects", "▣", "Autobuses"],
     ["tasks", "☷", "Hojas de ruta"],
@@ -123,6 +124,10 @@
   async function api(path, { method = "GET", body, binary = false } = {}) {
     const token = localStorage.getItem("carlabToken");
     if (!token) {
+      if (qrEntry()) {
+        qrLogin();
+        throw Error("Acceso QR");
+      }
       location.replace("/?access=account");
       throw Error("Inicia sesión.");
     }
@@ -136,6 +141,10 @@
     });
     if (r.status === 401) {
       localStorage.removeItem("carlabToken");
+      if (qrEntry()) {
+        qrLogin();
+        throw Error("Acceso QR");
+      }
       location.replace("/?access=account");
       throw Error("Sesión vencida.");
     }
@@ -173,13 +182,31 @@
           }
         } catch {}
       }
+      const qr = !S.boot ? qrEntry() : "";
+      if (qr) {
+        if (!boot.projects.some((p) => p.id === qr))
+          throw Error(
+            "Esta unidad no está asignada a tu cuenta o ya está archivada.",
+          );
+        projectId = qr;
+        S.view = "floor";
+        S.floorFilter = "all";
+      }
       const selected =
         boot.projects.find((p) => p.id === projectId)?.id ||
         boot.projects.find((p) => p.data.status === "activo")?.id ||
         boot.projects[0]?.id ||
         "";
-      const bundle = selected ? await api("/projects/" + selected) : null;
+      const [bundle, plantData] = selected
+        ? await Promise.all([
+            api("/projects/" + selected),
+            api("/plant/" + selected + "/state"),
+          ])
+        : [null, null];
       if (ticket !== S.loadId) return;
+      S.plant = plantData;
+      S.scenario = S.nextScenario?.unit === selected ? S.nextScenario : null;
+      S.nextScenario = null;
       S.boot = boot;
       S.projectId = selected;
       S.bundle = bundle;
@@ -218,6 +245,15 @@
     window.scrollTo(0, oldTop);
   }
   function heading(title, subtitle, actions = "") {
+    const related = {
+      projects: ["standards", "Versiones aprobadas"],
+      planning: ["schedule", "Reprogramar"],
+      material: ["kits", "Kits por actividad"],
+      inspection: ["passport", "Pasaporte de pruebas"],
+      change: ["revisions", "Revisiones por unidad"],
+    }[S.view];
+    if (related && S.bundle && !isTechnician())
+      actions += plantButton(related[1], "open", related[0]);
     return `<div class="heading"><div><div class="kicker">${S.view === "projects" ? "LÍNEA DE PRODUCCIÓN" : esc(data().unit || "AUTECO") + " / FABRICACIÓN"}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="actions">${actions}</div></div>`;
   }
   function filteredTasks() {
@@ -319,7 +355,7 @@
     );
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
-    return `<article class="work-ticket ${esc(d.status)}"><header><small>HR-${esc(task.folio)} · ${esc(stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}<footer>${actions.join("")}</footer></article>`;
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>HR-${esc(task.folio)} · ${esc(stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
   }
   function isCommitted(t) {
     return (t.data.weekCommitments || "")
@@ -356,7 +392,8 @@
           : "Actividades asignadas a tu cuenta",
         isTechnician()
           ? ""
-          : btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
+          : plantButton("QR de la unidad", "qr") +
+              btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
       ) +
       `<section class="shift-summary"><div><small>SEMANA DEL ${esc(fmt(weekStart(S.weekDate || now)).toUpperCase())}</small><h2>${released} de ${weekly.length} actividades liberadas</h2><div class="shift-meter"><i style="width:${weekly.length ? (100 * released) / weekly.length : 0}%"></i></div></div><label>Consultar semana<input type="date" id="weekPicker" value="${esc(S.weekDate || now)}"></label></section>
       <div class="filter-strip" aria-label="Filtrar actividades">${tabs.map(([key, title, rows]) => btn(title + " <b>" + rows.length + "</b>", "floor-filter", 'data-filter="' + key + '" aria-pressed="' + (key === filter) + '"', key === filter ? "selected" : "")).join("")}</div>
@@ -388,7 +425,7 @@
     );
     dialog(
       esc(d.title),
-      `<div class="panel-head">${status(d.status)}<small>HR-${esc(r.folio)}</small></div><h3>Instrucciones</h3><p class="preserve">${esc(d.instructions || "Sin instrucciones adicionales.")}</p><h3>Equipo requerido</h3><p>${esc(d.equipment || "Sin equipo indicado.")}</p><h3>Materiales</h3>${
+      `<div class="panel-head">${status(d.status)}<small>HR-${esc(r.folio)}</small></div><h3>Instrucción vigente</h3><p class="preserve">${esc(plantState().targets.find((x) => x.task === r.id)?.instruction || d.instructions || "Sin instrucciones adicionales.")}</p><h3>Equipo requerido</h3><p>${esc(d.equipment || "Sin equipo indicado.")}</p><h3>Materiales</h3>${
         records("material")
           .filter((m) => m.data.taskId === r.id)
           .map(
@@ -411,7 +448,12 @@
               "</p>",
           )
           .join("") || "<p>Sin solicitudes.</p>"
-      }<h3>Evidencias</h3>${files.map(fileRow).join("") || "<p>Sin fotos.</p>"}`,
+      }${kitSummary(r.id)}${revisionBlock(r.id)}${plantState()
+        .checks.filter((c) => c.task === r.id)
+        .map(checkCard)
+        .join(
+          "",
+        )}${openUnit() ? plantButton("Proponer cambio de ingeniería", "propose", r.id) : ""}<h3>Evidencias</h3>${files.map(fileRow).join("") || "<p>Sin fotos.</p>"}`,
     );
   }
   async function floorAction(action, b) {
@@ -1011,6 +1053,1126 @@
         )}<p class="muted spaced">El avance cuenta actividades finales, sin duplicar sus agrupadores. Las etapas sin actividad aportan 0%. La ponderación se fija antes de la primera liberación.</p></section></div><div class="notice spaced">La liberación interna de producción no sustituye pruebas reglamentarias ni certificaciones del vehículo. El expediente conserva sus evidencias y no se elimina al archivarlo.</div>`
     );
   }
+  const plantTabs = [
+    ["schedule", "Reprogramador"],
+    ["revisions", "Ingeniería"],
+    ["kits", "Kits de material"],
+    ["passport", "Pasaporte"],
+    ["standards", "Versiones"],
+  ];
+  const plantState = () =>
+    S.plant || {
+      targets: [],
+      proposals: [],
+      checks: [],
+      trials: [],
+      standards: [],
+      shifts: [],
+    };
+  const plantPost = (route, body) =>
+    api("/plant/" + S.projectId + "/" + route, { method: "POST", body });
+  const plantButton = (label, action, id = "", cls = "small") =>
+    btn(label, "plant-" + action, 'data-id="' + esc(id) + '"', cls);
+  const taskTitle = (id) => find(id)?.data.title || "Actividad";
+  const detail = (title, inside) =>
+    '<details class="plant-detail"><summary>' +
+    esc(title) +
+    "</summary>" +
+    inside +
+    "</details>";
+  const card = (title, body, actions = "", meta = "") =>
+    '<article class="work-ticket plant-card">' +
+    (meta ? "<small>" + esc(meta) + "</small>" : "") +
+    "<h3>" +
+    esc(title) +
+    "</h3>" +
+    body +
+    (actions ? "<footer>" + actions + "</footer>" : "") +
+    "</article>";
+  const cards = (items, empty) =>
+    items.length
+      ? '<div class="plant-grid">' + items.join("") + "</div>"
+      : '<p class="plant-empty">' + esc(empty) + "</p>";
+  const line = (s) => "<p>" + esc(s) + "</p>";
+  const sourceTasks = () =>
+    records("task").filter((t) => t.data.status !== "cancelado");
+  const checkRows = (name, items) =>
+    '<div class="checks">' +
+    items
+      .map(
+        ([value, title, checked]) =>
+          '<label><input type="checkbox" name="' +
+          name +
+          '" value="' +
+          esc(value) +
+          '" ' +
+          (checked ? "checked" : "") +
+          ">" +
+          esc(title) +
+          "</label>",
+      )
+      .join("") +
+    "</div>";
+  const photoInput =
+    '<label class="field full">Adjuntar foto (opcional)<input type="file" name="picture" accept="image/jpeg,image/png,image/webp"></label>';
+  const taskChoice = (selected) =>
+    field("task", "Actividad", selected, {
+      items: sourceTasks().map((t) => [t.id, t.data.title]),
+      required: true,
+      full: true,
+    });
+  const openUnit = () => !["archivado", "liberado"].includes(data().status);
+  const kitParts = (id) =>
+    records("material").filter(
+      (m) =>
+        m.data.taskId === id &&
+        m.data.status !== "cancelado" &&
+        (m.data.kit || m.data.critical),
+    );
+  function kitSummary(id) {
+    const parts = kitParts(id);
+    if (!parts.length) return "";
+    const missing = parts.filter((m) => m.data.delivered < m.data.quantity);
+    if (
+      !missing.length &&
+      parts.some((m) => m.data.critical && m.data.status !== "entregado")
+    )
+      return '<div class="plant-kit"><strong>Confirma la entrega del material crítico</strong></div>';
+    const description = missing
+      .map(
+        (m) =>
+          Math.round((m.data.quantity - m.data.delivered) * 100) / 100 +
+          " " +
+          m.data.unit +
+          " · " +
+          m.data.title,
+      )
+      .join(", ");
+    return (
+      '<div class="plant-kit"><strong>' +
+      (missing.length ? "Falta entregar al piso" : "Kit completo en piso") +
+      "</strong>" +
+      (description ? "<span>" + esc(description) + "</span>" : "") +
+      "</div>"
+    );
+  }
+  function revisionBlock(taskId) {
+    const list = plantState().targets.filter((v) => v.task === taskId);
+    if (!list.length) return "";
+    return list
+      .map((v) =>
+        card(
+          "Rev. " + v.seq + " · " + v.title,
+          line(v.instruction) +
+            line(
+              v.verified_at
+                ? "Verificó " +
+                    v.verifier +
+                    " · " +
+                    purchaseStamp(v.verified_at)
+                : v.installed
+                  ? "Instalación existente · requiere inspección de Admin"
+                  : "Pendiente de verificar en piso",
+            ),
+          (v.photo
+            ? plantButton("Ver foto de referencia", "reference", v.photo)
+            : "") +
+            (!v.verified_at && (!v.installed || S.boot.canValidate)
+              ? btn(
+                  v.installed ? "Confirmar inspección" : "Verificar aplicación",
+                  "plant-verify",
+                  'data-id="' + esc(v.id) + '" data-task="' + esc(taskId) + '"',
+                  "small",
+                )
+              : ""),
+        ),
+      )
+      .join("");
+  }
+  function plantView() {
+    const tab = S.plantTab || "schedule",
+      p = plantState();
+    let actions = "",
+      body = "";
+    if (tab === "schedule") {
+      if (openUnit())
+        actions =
+          plantButton("Configurar turnos", "shift") +
+          plantButton("Simular escenario", "scenario", "", "primary");
+      const scenario = S.scenario;
+      body = !scenario
+        ? line(
+            "Configura los turnos y simula la semana para ver qué trabajos caben y cuáles siguen bloqueados.",
+          )
+        : "";
+      if (scenario) {
+        const r = scenario.result;
+        body += card(
+          "Resultado del escenario",
+          line(
+            r.forecast
+              ? "Fin estimado de fabricación: " +
+                  fmt(r.forecast) +
+                  (r.delta !== null
+                    ? " · " +
+                      (r.delta > 0
+                        ? r.delta + " días después de la meta"
+                        : r.delta === 0
+                          ? "en la fecha objetivo"
+                          : Math.abs(r.delta) + " días antes de la meta")
+                    : "")
+              : "Entrega por confirmar. Revisa las actividades sin estimación.",
+          ) +
+            (scenario.baseline
+              ? line(
+                  "Con las fechas de material anteriores: " +
+                    (scenario.baseline.forecast
+                      ? fmt(scenario.baseline.forecast)
+                      : "sin estimación completa"),
+                )
+              : "") +
+            line(
+              r.planned.length +
+                " actividades programables · " +
+                r.issues.length +
+                " sin programar",
+            ) +
+            line(
+              "Supone entrega a piso en la fecha prevista y liberación de Calidad al terminar cada actividad.",
+            ),
+          r.planned.length && openUnit()
+            ? plantButton("Revisar y aplicar", "apply", "", "primary")
+            : "",
+        );
+        body += cards(
+          r.planned.map((t) =>
+            card(
+              t.title,
+              line(t.name + " · " + fmt(t.start) + " a " + fmt(t.end)) +
+                line(t.reason) +
+                detail(
+                  "Ver horas y fechas actuales",
+                  line(
+                    "Antes: " +
+                      (t.priorStart ? fmt(t.priorStart) : "sin inicio") +
+                      " / " +
+                      (t.priorEnd ? fmt(t.priorEnd) : "sin fecha final"),
+                  ) +
+                    line(
+                      Object.entries(t.days)
+                        .map(([d, h]) => fmt(d) + " · " + h + " h")
+                        .join(" / "),
+                    ),
+                ),
+            ),
+          ),
+          "Sin propuestas de asignación.",
+        );
+        if (r.issues.length)
+          body += detail(
+            "Actividades sin programar (" + r.issues.length + ")",
+            r.issues.map((x) => card(x.title, line(x.reason))).join(""),
+          );
+      }
+      body += detail(
+        "Turnos registrados (" + p.shifts.length + ")",
+        p.shifts
+          .map((s) =>
+            line(
+              fmt(s.day) +
+                " · " +
+                s.name +
+                " · " +
+                s.hours +
+                " h · " +
+                s.stages
+                  .map((id) => s.qualifications?.[id] || stageName(id))
+                  .join(", "),
+            ),
+          )
+          .join("") || line("Todavía no hay turnos."),
+      );
+    }
+    if (tab === "revisions") {
+      if (openUnit() && sourceTasks().length)
+        actions = plantButton("Proponer revisión", "propose", "", "primary");
+      body = cards(
+        p.proposals.map((v) =>
+          card(
+            v.title,
+            line(v.instruction) +
+              line(
+                "Propuso " + v.proposer + " · " + purchaseStamp(v.created_at),
+              ) +
+              (v.approved_at
+                ? detail(
+                    "Unidades y verificación",
+                    (v.destinations || [])
+                      .map((x) =>
+                        line(
+                          x.unit +
+                            " · " +
+                            x.title +
+                            " · " +
+                            (x.verified_at
+                              ? "Verificó " +
+                                x.verifier +
+                                " el " +
+                                purchaseStamp(x.verified_at)
+                              : x.installed
+                                ? "Inspección pendiente"
+                                : "Aplicación pendiente"),
+                        ),
+                      )
+                      .join(""),
+                  )
+                : ""),
+            (v.photo
+              ? plantButton("Foto de propuesta", "photo", v.photo)
+              : "") +
+              (!v.approved_at && S.boot.canValidate
+                ? plantButton("Elegir unidades y aprobar", "approve", v.id)
+                : ""),
+            "Rev. " +
+              v.seq +
+              " · " +
+              (v.approver ? "Aprobó " + v.approver : "Pendiente de aprobación"),
+          ),
+        ),
+        "Aún no hay propuestas de esta unidad.",
+      );
+      if (p.targets.length)
+        body += detail(
+          "Revisiones recibidas en esta unidad",
+          [...new Set(p.targets.map((x) => x.task))]
+            .map(
+              (id) => "<h3>" + esc(taskTitle(id)) + "</h3>" + revisionBlock(id),
+            )
+            .join(""),
+        );
+    }
+    if (tab === "kits") {
+      if (openUnit() && sourceTasks().length)
+        actions = plantButton("Agregar pieza al kit", "kit", "", "primary");
+      body = cards(
+        sourceTasks()
+          .filter((t) => kitParts(t.id).length)
+          .map((t) =>
+            card(
+              t.data.title,
+              kitSummary(t.id) +
+                detail(
+                  "Piezas y solicitudes",
+                  kitParts(t.id)
+                    .map(
+                      (m) =>
+                        '<div class="plant-part">' +
+                        line(
+                          m.data.title +
+                            " · " +
+                            m.data.delivered +
+                            " de " +
+                            m.data.quantity +
+                            " " +
+                            m.data.unit +
+                            " en piso",
+                        ) +
+                        (m.data.promised
+                          ? line("Entrega prevista: " + fmt(m.data.promised))
+                          : "") +
+                        plantButton(
+                          "Solicitud MAT-" + m.folio,
+                          "receipt",
+                          m.id,
+                        ) +
+                        (openUnit()
+                          ? btn(
+                              "Actualizar entrega",
+                              "edit",
+                              'data-id="' + esc(m.id) + '"',
+                              "small",
+                            )
+                          : "") +
+                        "</div>",
+                    )
+                    .join(""),
+                ),
+              openUnit() ? plantButton("Agregar pieza", "kit", t.id) : "",
+            ),
+          ),
+        "Vincula las piezas que necesita cada actividad. Los materiales críticos existentes ya forman parte del kit.",
+      );
+    }
+    if (tab === "passport") {
+      actions =
+        plantButton("Descargar expediente PDF", "passport-pdf") +
+        (openUnit() && sourceTasks().length
+          ? plantButton("Definir prueba", "check", "", "primary")
+          : "");
+      body = cards(
+        p.checks.map((c) => checkCard(c)),
+        "Define la primera prueba de esta unidad con su criterio de aceptación.",
+      );
+    }
+    if (tab === "standards") {
+      actions =
+        S.boot.canValidate && sourceTasks().length
+          ? plantButton("Publicar versión aprobada", "publish", "", "primary")
+          : "";
+      const latest = p.standards.filter(
+        (s, i, all) => all.findIndex((v) => v.source === s.source) === i,
+      );
+      const older = p.standards.filter((s) => !latest.includes(s));
+      body = cards(
+        latest.map((s) =>
+          card(
+            s.title,
+            line(
+              (s.model || "Modelo sin especificar") +
+                " · Aprobó " +
+                s.approver +
+                " · " +
+                purchaseStamp(s.created_at),
+            ),
+            plantButton("Crear unidad desde esta versión", "build", s.id),
+            "Versión " + s.seq,
+          ),
+        ),
+        "Publica una versión de fabricación para reutilizar sus actividades, kits e instrucciones.",
+      );
+      if (older.length)
+        body += detail(
+          "Versiones anteriores",
+          older
+            .map((s) =>
+              line(
+                "V" +
+                  s.seq +
+                  " · " +
+                  s.title +
+                  " · " +
+                  s.approver +
+                  " · " +
+                  purchaseStamp(s.created_at),
+              ),
+            )
+            .join(""),
+        );
+    }
+    return (
+      heading(
+        "Operación de planta",
+        esc(data().unit) + " · " + esc(data().title),
+        plantButton("QR de la unidad", "qr"),
+      ) +
+      '<div class="plant-tabs" aria-label="Herramientas de planta">' +
+      plantTabs
+        .map(([id, n]) =>
+          btn(
+            n,
+            "plant-tab",
+            'data-id="' + id + '" aria-pressed="' + (tab === id) + '"',
+            tab === id ? "active" : "",
+          ),
+        )
+        .join("") +
+      "</div>" +
+      '<div class="panel-head"><h2>' +
+      plantTabs.find((t) => t[0] === tab)[1] +
+      '</h2><div class="actions">' +
+      actions +
+      "</div></div>" +
+      body
+    );
+  }
+  function trialHistory(c) {
+    return plantState().trials.filter((t) => t.check_id === c.id);
+  }
+  function checkCard(c) {
+    const history = trialHistory(c),
+      last = history[0];
+    const active =
+      openUnit() &&
+      !["liberado", "cancelado"].includes(find(c.task)?.data.status);
+    let action = "";
+    if (active && last?.result === "rechazado" && !last.fixed_at)
+      action = plantButton("Registrar corrección", "fix", c.id);
+    else if (active && S.boot.canValidate)
+      action = plantButton(
+        last ? "Repetir prueba" : "Registrar resultado",
+        "trial",
+        c.id,
+      );
+    const historyHtml = history
+      .map(
+        (t) =>
+          '<div class="plant-part">' +
+          line(
+            (t.result === "aprobado" ? "Aprobó" : "Rechazó") +
+              " · " +
+              t.inspector +
+              " · " +
+              purchaseStamp(t.created_at),
+          ) +
+          line(t.notes) +
+          (t.photo && !isTechnician()
+            ? plantButton("Ver evidencia", "photo", t.photo)
+            : "") +
+          (t.fix
+            ? line(
+                "Corrección: " +
+                  t.fix +
+                  " · " +
+                  t.fixer +
+                  " · " +
+                  purchaseStamp(t.fixed_at),
+              )
+            : "") +
+          "</div>",
+      )
+      .join("");
+    return card(
+      c.title,
+      line(c.criterion) +
+        (history.length
+          ? detail("Historial (" + history.length + ")", historyHtml)
+          : ""),
+      action,
+      taskTitle(c.task) +
+        " · " +
+        (!last
+          ? "Pendiente"
+          : last.result === "aprobado"
+            ? "Aprobada"
+            : last.fixed_at
+              ? "Pendiente de repetir"
+              : "Corrección abierta"),
+    );
+  }
+  function plantForm(title, content, handler, label) {
+    let form = formWrap(content);
+    if (label)
+      form = form.replace(
+        'class="primary">Guardar',
+        'class="primary">' + label,
+      );
+    if (label === "Calcular escenario")
+      form = form
+        .replace(
+          '<form id="editForm">',
+          '<form id="editForm" data-simulation="true">',
+        )
+        .replace(
+          "Los cambios se guardan al confirmar.",
+          "La simulación conserva la programación actual.",
+        );
+    dialog(title, form, handler);
+  }
+  async function plantAction(action, b) {
+    const id = b.dataset.id,
+      p = plantState();
+    if (action === "open") {
+      S.view = "plant";
+      S.plantTab = id;
+      render();
+      return;
+    }
+    if (action === "tab") {
+      S.plantTab = id;
+      render();
+      return;
+    }
+    if (action === "qr") {
+      unitQr();
+      return;
+    }
+    if (action === "receipt") {
+      await purchaseAction("purchase-pdf", id);
+      return;
+    }
+    if (action === "photo") {
+      await preview(id);
+      return;
+    }
+    if (action === "reference") {
+      const blob = await api("/plant/" + S.projectId + "/reference/" + id, {
+        binary: true,
+      });
+      if (closeDialog.url) URL.revokeObjectURL(closeDialog.url);
+      closeDialog.url = URL.createObjectURL(blob);
+      dialog(
+        "Referencia aprobada",
+        '<img class="preview-img" src="' +
+          closeDialog.url +
+          '" alt="Foto de la instrucción aprobada">',
+      );
+      return;
+    }
+    if (action === "kit") {
+      editRecord("material", null, {
+        kit: true,
+        taskId: id || sourceTasks()[0]?.id,
+      });
+      return;
+    }
+    if (action === "propose") {
+      const task = id || sourceTasks()[0]?.id;
+      const fields =
+        (id ? line(taskTitle(id)) : taskChoice(task)) +
+        field("title", "Nombre del cambio", "", {
+          required: true,
+          full: true,
+        }) +
+        field("instruction", "Nueva instrucción de trabajo", "", {
+          type: "textarea",
+          required: true,
+          full: true,
+        }) +
+        photoInput;
+      plantForm(
+        "Proponer revisión",
+        fields,
+        async (fd) => {
+          const taskId = id || fd.get("task"),
+            photo = fd.get("picture");
+          const file = photo?.size
+            ? await uploadFile(
+                photo,
+                "evidence",
+                photo.name,
+                "Propuesta de ingeniería",
+                taskId,
+                "revision",
+              )
+            : null;
+          await plantPost("propose", {
+            task: taskId,
+            title: fd.get("title"),
+            instruction: fd.get("instruction"),
+            photo: file?.id,
+          });
+        },
+        "Enviar propuesta",
+      );
+      return;
+    }
+    if (action === "approve") {
+      const rev = p.proposals.find((x) => x.id === id);
+      const projects = S.boot.projects.filter(
+        (p) => p.data.status !== "archivado",
+      );
+      const versions = new Map();
+      const group = (unit) =>
+        '<details class="task-fold" data-unit="' +
+        esc(unit.id) +
+        '" ' +
+        (unit.id === S.projectId ? "open" : "") +
+        "><summary>" +
+        esc(unit.data.unit + " · " + unit.data.title) +
+        "</summary><div data-choices></div></details>";
+      plantForm(
+        "Aprobar revisión " + rev.seq,
+        line(rev.instruction) + projects.map(group).join(""),
+        async (fd) => {
+          const targets = fd
+            .getAll("target")
+            .map((id) => ({ id, version: versions.get(id) }));
+          if (!targets.length)
+            throw Error("Selecciona al menos una actividad.");
+          await plantPost("approve", { revision: id, targets });
+        },
+        "Aprobar para las actividades elegidas",
+      );
+      for (const el of document.querySelectorAll("#editor [data-unit]")) {
+        const fill = async () => {
+          if (!el.open || el.dataset.loaded) return;
+          el.dataset.loaded = "loading";
+          const out = el.querySelector("[data-choices]");
+          out.textContent = "Cargando actividades…";
+          try {
+            const bundle =
+              el.dataset.unit === S.projectId
+                ? S.bundle
+                : await api("/projects/" + el.dataset.unit);
+            const list = bundle.records.filter(
+              (t) => t.kind === "task" && t.data.status !== "cancelado",
+            );
+            list.forEach((t) => versions.set(t.id, t.version));
+            out.innerHTML = list.length
+              ? checkRows(
+                  "target",
+                  list.map((t) => [
+                    t.id,
+                    t.data.title +
+                      " · " +
+                      (labels[t.data.status] || t.data.status),
+                    t.id === rev.origin_task,
+                  ]),
+                )
+              : line("Sin actividades.");
+            el.dataset.loaded = "yes";
+          } catch (e) {
+            delete el.dataset.loaded;
+            out.textContent =
+              e.message + " Cierra y abre la unidad para reintentar.";
+          }
+        };
+        el.addEventListener("toggle", fill);
+        await fill();
+      }
+      return;
+    }
+    if (action === "verify") {
+      const v = p.targets.find((x) => x.id === id && x.task === b.dataset.task);
+      plantForm(
+        "Verificar revisión",
+        line(v.instruction) + line(taskTitle(v.task)),
+        () => plantPost("verify", { revision: id, task: v.task }),
+        v.installed ? "Registrar inspección" : "Confirmar aplicación",
+      );
+      return;
+    }
+    if (action === "check") {
+      plantForm(
+        "Definir prueba",
+        taskChoice() +
+          field("title", "Prueba", "", { required: true, full: true }) +
+          field("criterion", "Criterio de aceptación", "", {
+            type: "textarea",
+            required: true,
+            full: true,
+          }),
+        (fd) => plantPost("check", Object.fromEntries(fd)),
+      );
+      return;
+    }
+    if (action === "trial" || action === "fix") {
+      const c = p.checks.find((x) => x.id === id),
+        last = trialHistory(c)[0];
+      if (action === "fix") {
+        plantForm(
+          "Registrar corrección",
+          line(c.title) +
+            line(last.notes) +
+            field("fix", "Trabajo realizado", "", {
+              required: true,
+              full: true,
+              type: "textarea",
+            }),
+          (fd) =>
+            plantPost("fix", { check: id, last: last.id, fix: fd.get("fix") }),
+        );
+        return;
+      }
+      plantForm(
+        "Registrar resultado",
+        line(c.title + " · " + c.criterion) +
+          field("result", "Resultado", "", {
+            items: [
+              ["", "Seleccionar"],
+              ["aprobado", "Aprobado"],
+              ["rechazado", "Rechazado"],
+            ],
+            required: true,
+          }) +
+          field("notes", "Medición u observación", "", {
+            required: true,
+            full: true,
+            type: "textarea",
+          }) +
+          photoInput,
+        async (fd) => {
+          const photo = fd.get("picture"),
+            file = photo?.size
+              ? await uploadFile(
+                  photo,
+                  "evidence",
+                  photo.name,
+                  "Prueba " + c.title,
+                )
+              : null;
+          await plantPost("trial", {
+            check: id,
+            last: last?.id,
+            result: fd.get("result"),
+            notes: fd.get("notes"),
+            photo: file?.id,
+          });
+        },
+      );
+      return;
+    }
+    if (action === "passport-pdf") {
+      await passportPdf();
+      return;
+    }
+    if (action === "publish") {
+      plantForm(
+        "Publicar versión de fabricación",
+        line(
+          "Se guardarán las instrucciones vigentes, dependencias, kits y criterios de prueba de " +
+            data().unit +
+            ".",
+        ) +
+          field("title", "Nombre de la versión", "", {
+            required: true,
+            full: true,
+          }),
+        (fd) => plantPost("publish", { title: fd.get("title") }),
+        "Aprobar y publicar",
+      );
+      return;
+    }
+    if (action === "build") {
+      const v = p.standards.find((s) => s.id === id);
+      plantForm(
+        "Crear desde versión " + v.seq,
+        line(v.title) +
+          field("unit", "Número de la nueva unidad", "", { required: true }) +
+          field("title", "Nombre del proyecto", "", { required: true }) +
+          field("start", "Inicio", "", { type: "date" }) +
+          field("target", "Entrega objetivo", "", { type: "date" }),
+        async (fd) => {
+          const created = await plantPost("build", {
+            ...Object.fromEntries(fd),
+            standard: id,
+          });
+          S.projectId = created.id;
+          S.view = "floor";
+          S.floorFilter = "all";
+        },
+        "Crear unidad",
+      );
+      return;
+    }
+    if (action === "shift") {
+      plantForm(
+        "Disponibilidad de turno",
+        field("tech", "Técnico", "", {
+          items: (S.boot.technicians || []).map((t) => [t.id, t.nombre]),
+          required: true,
+          full: true,
+        }) +
+          field("day", "Desde", today(), { type: "date", required: true }) +
+          field("until", "Hasta (incluido)", today(), {
+            type: "date",
+            required: true,
+          }) +
+          field("hours", "Horas disponibles por día", 8, {
+            type: "number",
+            min: 0,
+            max: 24,
+            required: true,
+          }) +
+          section("Etapas para las que está habilitado") +
+          checkRows(
+            "stages",
+            stages().map((s) => [s.id, s.name, false]),
+          ) +
+          line(
+            "El rango incluye fines de semana. Un turno de 0 horas registra descanso. Reemplaza la disponibilidad de esa cuenta para esos días.",
+          ),
+        (fd) =>
+          plantPost("shift", {
+            ...Object.fromEntries(fd),
+            stages: fd.getAll("stages"),
+          }),
+      );
+      return;
+    }
+    if (action === "scenario") {
+      const pending = records("material").filter(
+        (m) =>
+          (m.data.kit || m.data.critical) &&
+          m.data.status !== "cancelado" &&
+          m.data.delivered < m.data.quantity,
+      );
+      plantForm(
+        "Simular producción",
+        field("start", "Planificar a partir de", today(), {
+          type: "date",
+          required: true,
+          full: true,
+        }) +
+          detail(
+            "Probar fechas de entrega de material (" + pending.length + ")",
+            pending
+              .map((m) =>
+                field(
+                  m.id,
+                  m.data.title + " · MAT-" + m.folio,
+                  m.data.promised || "",
+                  { type: "date" },
+                ),
+              )
+              .join("") || line("Sin faltantes."),
+          ),
+        async (fd) => {
+          const start = fd.get("start"),
+            promises = {};
+          for (const m of pending) {
+            const d = fd.get(m.id);
+            if (d && d !== m.data.promised) promises[m.id] = d;
+          }
+          const baseline = Object.keys(promises).length
+            ? await plantPost("simulate", { start })
+            : null;
+          const result = await plantPost("simulate", { start, promises });
+          S.nextScenario = {
+            unit: S.projectId,
+            start,
+            promises,
+            result,
+            baseline,
+          };
+        },
+        "Calcular escenario",
+      );
+      return;
+    }
+    if (action === "apply") {
+      const s = S.scenario;
+      plantForm(
+        "Aplicar reprogramación",
+        line(
+          s.result.planned.length +
+            " hojas recibirán fechas y técnico. Las actividades sin estimación conservarán su programación.",
+        ) +
+          line(
+            "Las fechas de entrega a piso que modificaste en el escenario quedarán registradas.",
+          ) +
+          line(
+            "La estimación supone que Calidad libera cada actividad a tiempo.",
+          ),
+        () =>
+          plantPost("apply", {
+            start: s.start,
+            promises: s.promises,
+            fingerprint: s.result.fingerprint,
+          }),
+        "Confirmar y aplicar",
+      );
+      return;
+    }
+  }
+  let technicianMark = null,
+    checkingShift = false;
+  async function syncShift() {
+    if (
+      !S.boot ||
+      !isTechnician() ||
+      checkingShift ||
+      S.busy ||
+      document.hidden ||
+      $("#editor")?.open
+    )
+      return;
+    checkingShift = true;
+    try {
+      const { mark } = await api("/plant-pulse");
+      if (mark !== technicianMark && !$("#editor")?.open && !S.busy) {
+        await load();
+        technicianMark = mark;
+      }
+    } catch {
+    } finally {
+      checkingShift = false;
+    }
+  }
+  function qrEntry() {
+    const value = new URLSearchParams(location.search || "").get("unidad");
+    return value && /^[a-zA-Z0-9-]{1,80}$/.test(value) ? value : "";
+  }
+  function unitQr() {
+    const url = new URL("/auteco.html", location.origin);
+    url.searchParams.set("unidad", S.projectId);
+    const qr = window.qrcode(0, "M");
+    qr.addData(url.href);
+    qr.make();
+    dialog(
+      "QR de la unidad " + esc(data().unit),
+      '<div class="plant-qr">' +
+        qr.createSvgTag({ cellSize: 5, margin: 22, scalable: true }) +
+        "</div>" +
+        line(
+          "Escanea con la cámara del celular para abrir esta unidad con tu cuenta.",
+        ) +
+        '<div class="actions"><button type="button" id="saveQr" class="primary">Descargar etiqueta PDF</button></div>',
+    );
+    $("#saveQr").onclick = () => {
+      const doc = new window.jspdf.jsPDF({ unit: "mm", format: [80, 100] });
+      const count = qr.getModuleCount(),
+        size = 56 / count;
+      doc.setFillColor(21, 25, 35);
+      for (let y = 0; y < count; y++)
+        for (let x = 0; x < count; x++)
+          if (qr.isDark(y, x))
+            doc.rect(
+              12 + x * size,
+              21 + y * size,
+              size + 0.015,
+              size + 0.015,
+              "F",
+            );
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.text("CARLAB  /  AUTECO", 40, 11, { align: "center" });
+      doc.setFontSize(11);
+      doc.text(doc.splitTextToSize(data().unit, 70).slice(0, 2), 40, 86, {
+        align: "center",
+      });
+      doc.setFontSize(8);
+      doc.text("Abrir hoja de ruta", 40, 97, { align: "center" });
+      doc.save("AUTECO_QR_" + data().unit + ".pdf");
+    };
+  }
+  function qrLogin() {
+    const target = $("#app");
+    target.innerHTML =
+      '<div class="boot"><div class="plant-login"><strong>AUTECO</strong><h1>Acceso a la unidad</h1><form id="qrLogin"><label>Correo<input type="email" name="email" autocomplete="username" required></label><label>Contraseña<input type="password" name="password" autocomplete="current-password" required></label><p role="alert"></p><button class="primary">Entrar a mi jornada</button></form></div></div>';
+    target.setAttribute("aria-busy", "false");
+    $("#qrLogin").onsubmit = async (e) => {
+      e.preventDefault();
+      const form = e.target,
+        button = form.querySelector("button");
+      button.disabled = true;
+      try {
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.fromEntries(new FormData(form))),
+        });
+        const data = await r.json();
+        if (!r.ok) throw Error(data.error || "No se pudo entrar.");
+        localStorage.setItem("carlabToken", data.token);
+        location.reload();
+      } catch (err) {
+        form.querySelector("p").textContent = err.message;
+        button.disabled = false;
+      }
+    };
+  }
+  async function passportPdf() {
+    const p = plantState(),
+      doc = new window.jspdf.jsPDF({ unit: "mm", format: "letter" }),
+      unit = S.projectId;
+    const unitLabel = data().unit,
+      projectTitle = data().title;
+    const taskNames = new Map(records("task").map((t) => [t.id, t.data.title]));
+    const attemptsFor = (c) =>
+      p.trials
+        .filter((t) => t.check_id === c.id)
+        .slice()
+        .reverse();
+    const url = (id) => "/files/" + id;
+    const rowData = [];
+    for (const c of p.checks) {
+      const attempts = attemptsFor(c);
+      rowData.push([
+        c.title,
+        taskNames.get(c.task) || "Actividad",
+        c.criterion,
+        attempts.at(-1)?.result || "Pendiente",
+      ]);
+    }
+    doc.setFontSize(11);
+    doc.text("CARLAB  /  AUTECO", 16, 18);
+    doc.setFontSize(21);
+    doc.text("Pasaporte de pruebas", 16, 33);
+    doc.setFontSize(10);
+    doc.text(
+      doc.splitTextToSize(
+        unitLabel + " · " + projectTitle + " · " + purchaseStamp(Date.now()),
+        180,
+      ),
+      16,
+      44,
+    );
+    doc.autoTable({
+      startY: 62,
+      head: [["Prueba", "Actividad", "Criterio", "Último resultado"]],
+      body: rowData.length ? rowData : [["Sin pruebas definidas", "", "", ""]],
+      theme: "striped",
+      styles: { fontSize: 9 },
+      headStyles: { fillColor: [44, 49, 57] },
+      margin: { bottom: 20 },
+    });
+    for (const c of p.checks) {
+      doc.addPage();
+      doc.setFontSize(15);
+      const title = doc.splitTextToSize(c.title, 180);
+      doc.text(title, 16, 20);
+      const attempts = attemptsFor(c);
+      doc.autoTable({
+        startY: 25 + title.length * 5,
+        body: [
+          ["Actividad", taskNames.get(c.task) || "Actividad"],
+          ["Criterio de aceptación", c.criterion],
+          ...attempts.flatMap((a, i) => [
+            [
+              "Intento " + (i + 1),
+              a.result +
+                " · " +
+                a.inspector +
+                " · " +
+                purchaseStamp(a.created_at),
+            ],
+            ["Observación", a.notes],
+            ...(a.result === "rechazado"
+              ? [
+                  [
+                    "Corrección",
+                    a.fixed_at
+                      ? a.fix +
+                        " · " +
+                        a.fixer +
+                        " · " +
+                        purchaseStamp(a.fixed_at)
+                      : "Pendiente",
+                  ],
+                ]
+              : []),
+          ]),
+        ],
+        theme: "grid",
+        columnStyles: { 0: { cellWidth: 40 } },
+        styles: { fontSize: 9 },
+        margin: { bottom: 20 },
+      });
+      for (const [i, a] of attempts.entries()) {
+        if (!a.photo) continue;
+        if (S.projectId !== unit)
+          throw Error("Cambió la unidad. Genera el expediente nuevamente.");
+        const blob = await api(url(a.photo), { binary: true });
+        const printable =
+          ["image/png", "image/jpeg"].includes(blob.type) &&
+          blob.size <= 1024 * 1024
+            ? blob
+            : await imageBlob(blob);
+        const buffer = new Uint8Array(await printable.arrayBuffer());
+        const image = doc.getImageProperties(buffer);
+        doc.addPage();
+        doc.setFontSize(11);
+        doc.text(
+          doc.splitTextToSize(
+            c.title + " · Evidencia del intento " + (i + 1),
+            180,
+          ),
+          16,
+          20,
+        );
+        const k = Math.min(180 / image.width, 202 / image.height);
+        doc.addImage(buffer, image.fileType, 16, 44, image.width * k, image.height * k);
+      }
+    }
+    for (let i = 1; i <= doc.getNumberOfPages(); i++) {
+      doc.setPage(i);
+      doc.setFontSize(8);
+      doc.text("AUTECO · " + i + " / " + doc.getNumberOfPages(), 16, 269);
+    }
+    doc.save("AUTECO_Pasaporte_" + unitLabel + ".pdf");
+  }
+
   function view() {
     if (isTechnician() && !S.bundle)
       return noData(
@@ -1018,6 +2180,7 @@
         "Tus trabajos aparecerán aquí cuando Producción asigne una tarea a tu cuenta.",
       );
     if (S.view === "floor" && S.bundle) return floorView();
+    if (S.view === "plant" && S.bundle && !isTechnician()) return plantView();
     if (S.view === "projects") return projects();
     if (!S.bundle) return projects();
     const views = {
@@ -1112,7 +2275,11 @@
           form.dataset.dirty = "false";
           closeDialog();
           await load();
-          notify("Guardado correctamente.");
+          notify(
+            form.dataset.simulation
+              ? "Escenario calculado. Revisa las fechas antes de aplicar."
+              : "Guardado correctamente.",
+          );
         } catch (error) {
           if ($("#formError")) $("#formError").textContent = error.message;
           else
@@ -1364,6 +2531,10 @@
           d.delivered ?? 0,
           { type: "number", min: 0 },
         ) +
+        check("kit", "Pieza obligatoria del kit de esta actividad", d.kit) +
+        field("promised", "Entrega prevista a piso", d.promised, {
+          type: "date",
+        }) +
         field("needed", "Fecha requerida", d.needed, { type: "date" }) +
         check(
           "critical",
@@ -1506,7 +2677,10 @@
           payload.dependencies = fd.getAll("dependencies");
           payload.qualityRequired = fd.has("qualityRequired");
         }
-        if (kind === "material") payload.critical = fd.has("critical");
+        if (kind === "material") {
+          payload.critical = fd.has("critical");
+          payload.kit = fd.has("kit");
+        }
         if (kind === "inspection" && !S.boot.canValidate)
           payload.result = d.result || "pendiente";
         if (
@@ -1645,7 +2819,7 @@
       URL.revokeObjectURL(url);
     }
   }
-  async function uploadFile(file, kind, label, notes, taskId) {
+  async function uploadFile(file, kind, label, notes, taskId, purpose) {
     const maxMB = kind === "model" ? 24 : 8;
     if (file.size > maxMB * 1024 * 1024)
       throw Error("El archivo " + file.name + " supera " + maxMB + " MB.");
@@ -1665,6 +2839,7 @@
         notes,
         base64,
         taskId,
+        purpose,
       },
     });
   }
@@ -1725,8 +2900,8 @@
     const blob = await api("/files/" + id, { binary: true });
     closeDialog.url = URL.createObjectURL(blob);
     dialog(
-      esc(f.label),
-      `<img class="preview-img" src="${closeDialog.url}" alt="${esc(f.label)}">`,
+      esc(f?.label || "Evidencia"),
+      `<img class="preview-img" src="${closeDialog.url}" alt="${esc(f?.label || "Evidencia")}">`,
     );
   }
   function pdf(taskId) {
@@ -1927,6 +3102,10 @@
     if (!b) return;
     const a = b.dataset.action;
     try {
+      if (a.startsWith("plant-")) {
+        await plantAction(a.slice(6), b);
+        return;
+      }
       if (a === "task-date" || a === "task-template") {
         applyTaskShortcut(b);
         return;
@@ -2094,7 +3273,12 @@
       e.returnValue = "";
     }
   });
+  if (typeof window.setInterval === "function") {
+    window.setInterval(syncShift, 30000);
+    document.addEventListener("visibilitychange", syncShift);
+  }
   load().catch((error) => {
+    if (error.message === "Acceso QR") return;
     $("#app").innerHTML =
       `<div class="boot"><strong>AUTECO</strong><p>${esc(error.message)}</p><div class="actions">${btn("Volver a intentar", "refresh")}<a class="button" href="/?access=account">Ir al acceso CARLAB</a>${btn("Cerrar sesión", "logout")}</div></div>`;
   });
