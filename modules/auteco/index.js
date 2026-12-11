@@ -398,6 +398,29 @@ CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind)
 CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS auteco_floor_supervisors(user_id TEXT PRIMARY KEY REFERENCES users(id), active BOOLEAN NOT NULL, changed_by TEXT NOT NULL, changed_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
+CREATE TABLE IF NOT EXISTS auteco_data_migrations (
+  key TEXT PRIMARY KEY,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Bind the existing tablet account to its user ID once. Subsequent renames,
+-- new accounts and restarts must respect the administrator's saved decisions.
+WITH first_run AS (
+  INSERT INTO auteco_data_migrations (key) VALUES ('v3.3.1-supervisor-auteco')
+  ON CONFLICT DO NOTHING RETURNING key
+), candidates AS (
+  SELECT id, role, count(*) OVER () AS matches
+  FROM users
+  WHERE lower(trim(empresa)) = 'auteco' AND activo IS TRUE AND deleted_at IS NULL
+    -- Match the confirmed login without publishing the account address in the repository.
+    AND encode(sha256(convert_to(lower(trim(email)), 'UTF8')), 'hex') =
+        '8fbb4ddf81ec99d5cbcd723fc89fc0e224a811afbf56667d0e27751a18416c56'
+)
+INSERT INTO auteco_floor_supervisors (user_id, active, changed_by)
+SELECT id, true, first_run.key FROM candidates CROSS JOIN first_run
+WHERE matches = 1 AND role IN ('produccion', 'ingenieria')
+ON CONFLICT (user_id) DO UPDATE
+SET active = true, changed_by = EXCLUDED.changed_by, changed_at = now()
+WHERE auteco_floor_supervisors.active IS FALSE;
 `;
 function register(app, { pool, authRequired }) {
   const router = express.Router();
