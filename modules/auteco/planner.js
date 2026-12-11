@@ -7,10 +7,51 @@ const nextDay = (day) =>
 const later = (...dates) => dates.filter(Boolean).sort().pop() || "";
 const closed = (task) => ["cancelado", "liberado"].includes(task.data.status);
 
+// Only active, numbered activities in the same production station share a sequence.
+function stationSequence(project, tasks) {
+  const stages = new Map(
+    (project.data.stages || []).map((s) => [s.id, s.name]),
+  );
+  const station = (d) =>
+    String(d.station?.trim() || stages.get(d.stage) || d.stage || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .toLowerCase();
+  const groups = new Map();
+  for (const t of tasks) {
+    if (t.data.status === "cancelado" || !t.data.processOrder) continue;
+    const key = station(t.data);
+    if (!groups.has(key)) groups.set(key, new Map());
+    const group = groups.get(key),
+      order = t.data.processOrder;
+    if (!group.has(order)) group.set(order, []);
+    group.get(order).push(t);
+  }
+  const prior = new Map(),
+    waiting = new Map();
+  for (const group of groups.values()) {
+    let preceding = [],
+      firstOpen = null;
+    for (const order of [...group.keys()].sort((a, b) => a - b)) {
+      const step = group.get(order);
+      for (const t of step) {
+        prior.set(t.id, preceding);
+        if (firstOpen !== null) waiting.set(t.id, firstOpen);
+      }
+      if (firstOpen === null && step.some((t) => t.data.status !== "liberado"))
+        firstOpen = order;
+      preceding = step.map((t) => t.id);
+    }
+  }
+  return { prior, waiting };
+}
 function buildPlan({ project, rows, shifts, outside, start, promises }) {
   const tasks = rows.filter(
     (r) => r.kind === "task" && r.data.status !== "cancelado",
   );
+  const sequence = stationSequence(project, tasks);
   const supply = rows.filter(
     (r) =>
       r.kind === "material" &&
@@ -82,6 +123,7 @@ function buildPlan({ project, rows, shifts, outside, start, promises }) {
     const needs = [
       ...new Set([
         ...(d.dependencies || []),
+        ...(sequence.prior.get(t.id) || []),
         ...tasks.filter((x) => x.data.parentId === t.id).map((x) => x.id),
       ]),
     ];
@@ -249,4 +291,4 @@ function buildPlan({ project, rows, shifts, outside, start, promises }) {
     .digest("hex");
   return { planned, issues, forecast, target, delta, fingerprint };
 }
-module.exports = { buildPlan };
+module.exports = { buildPlan, stationSequence };

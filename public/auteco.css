@@ -1522,3 +1522,89 @@ body.modal-open {
 .form-grid > p {
   grid-column: 1/-1;
 }
+
+.qc-ticket {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1rem;
+  text-align: left;
+  min-height: 8rem;
+  overflow-wrap: anywhere;
+}
+.qc-ticket strong {
+  font-size: 1.1rem;
+}
+.qc-ticket span {
+  color: var(--muted);
+}
+.qc-ticket b {
+  color: var(--accent);
+  margin-top: auto;
+}
+#editor.qc-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 96vw);
+  max-height: 92vh;
+  max-height: 92dvh;
+  overflow: hidden;
+}
+.qc-dialog .dialog-head,
+.qc-bar {
+  flex: none;
+}
+.qc-dialog .dialog-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.qc-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 12px;
+  margin: 0 0 20px;
+}
+.qc-facts dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.qc-facts dd {
+  font-weight: 650;
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+.qc-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 12px 18px max(12px, env(safe-area-inset-bottom));
+  background: white;
+  border-top: 1px solid var(--line);
+}
+.qc-bar button,
+.qc-confirm .form-footer button {
+  min-height: 48px;
+  font-size: 1rem;
+}
+.qc-return {
+  border: 2px solid var(--ink);
+  color: var(--ink);
+}
+.qc-confirm .form-footer {
+  position: sticky;
+  bottom: 0;
+  background: white;
+  padding: 10px 0;
+}
+@media (max-width: 500px) {
+  .qc-bar {
+    padding-inline: 8px;
+    gap: 6px;
+  }
+  .qc-bar button {
+    padding: 6px;
+    font-size: 0.94rem;
+  }
+}

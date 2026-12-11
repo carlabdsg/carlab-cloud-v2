@@ -180,6 +180,10 @@
         return;
       }
       const boot = await api("/bootstrap");
+      if (boot.qualityOnly) {
+        location.replace("/auteco.html?calidad=1");
+        return;
+      }
       if (ticket !== S.loadId) return;
       if (!S.boot) {
         try {
@@ -379,6 +383,9 @@
         inspeccion: 3,
         liberado: 4,
       }[d.status] || 0;
+    const waiting =
+      task.waitingForStep != null &&
+      ["pendiente", "programado", "bloqueado"].includes(d.status);
     const actions = [];
     const open =
       !["liberado", "cancelado", "inspeccion"].includes(d.status) &&
@@ -389,7 +396,7 @@
           btn(
             d.status === "bloqueado" ? "Reanudar" : "Iniciar",
             "floor-state",
-            idAttr + ' data-state="en_proceso"',
+            idAttr + ' data-state="en_proceso"' + (waiting ? " disabled" : ""),
             "small primary",
           ),
         );
@@ -424,7 +431,7 @@
       actions.push(btn("Eliminar", "task-remove", idAttr, "small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
-    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">Espera la liberación del paso ' + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
   }
   function isCommitted(t) {
     return (t.data.weekCommitments || "")
@@ -1029,6 +1036,11 @@
         sent_at: submissions.get(t.id)?.created_at,
         station: t.data.station || stageName(t.data.stage),
         technician: assignedName(t),
+        step: t.data.processOrder,
+        start: t.data.start,
+        deadline: t.data.end,
+        equipment: t.data.equipment,
+        priority: t.data.priority,
         instructions: t.data.instructions,
         evidence: t.data.evidence || [],
         checks: records("inspection")
@@ -1043,60 +1055,90 @@
       rows.length +
       "</h2>" +
       cards(
-        rows.map((t) =>
-          card(
-            t.title,
-            line([t.station, t.technician].filter(Boolean).join(" · ")) +
-              (t.sender
-                ? line("Envió " + t.sender + " · " + purchaseStamp(t.sent_at))
-                : "") +
-              detail(
-                "Ver instrucción e inspecciones",
-                line(t.instructions || "Sin instrucción adicional.") +
-                  (t.checks || [])
-                    .map((c) =>
-                      line(
-                        c.title +
-                          " · " +
-                          (labels[c.result] || c.result) +
-                          (c.notes ? " · " + c.notes : ""),
-                      ),
-                    )
-                    .join("") +
-                  (t.evidence || [])
-                    .map((id, i) =>
-                      btn(
-                        "Foto " + (i + 1),
-                        "qc-photo",
-                        'data-id="' +
-                          esc(t.id) +
-                          '" data-file="' +
-                          esc(id) +
-                          '"',
-                        "small",
-                      ),
-                    )
-                    .join(""),
-              ),
-            S.qualityDesk || S.boot.user.role === "admin"
-              ? btn(
-                  "Autorizar",
-                  "qc-approve",
-                  'data-id="' + esc(t.id) + '"',
-                  "small primary",
-                ) +
-                  btn(
-                    "Devolver a producción",
-                    "qc-reject",
-                    'data-id="' + esc(t.id) + '"',
-                    "small",
-                  )
-              : "",
-            t.unit + " · HR-" + t.folio,
-          ),
+        rows.map(
+          (t) =>
+            '<button type="button" class="qc-ticket" data-action="qc-open" data-id="' +
+            esc(t.id) +
+            '" aria-haspopup="dialog">' +
+            "<small>" +
+            esc(t.unit) +
+            " · HR-" +
+            esc(t.folio) +
+            "</small><strong>" +
+            esc(t.title) +
+            "</strong><span>" +
+            esc([t.station, t.technician].filter(Boolean).join(" · ")) +
+            "</span><b>Revisar actividad →</b></button>",
         ),
         "No hay actividades en inspección.",
       )
+    );
+  }
+  function openReview(t) {
+    const attr = 'data-id="' + esc(t.id) + '"';
+    const fields = [
+      ["Unidad", t.unit],
+      ["Estación", t.station],
+      ["Técnico", t.technician],
+      ["Paso", t.step],
+      ["Inicio", t.start && fmt(t.start)],
+      ["Fecha objetivo", t.deadline && fmt(t.deadline)],
+      ["Prioridad", labels[t.priority] || t.priority],
+      ["Envió", t.sender],
+      ["En inspección desde", t.sent_at && purchaseStamp(t.sent_at)],
+    ].filter(([, v]) => v);
+    const checks = (t.checks || [])
+      .map(
+        (c) =>
+          "<li><strong>" +
+          esc(c.title) +
+          "</strong> · " +
+          esc(labels[c.result] || c.result) +
+          (c.notes ? line(c.notes) : "") +
+          "</li>",
+      )
+      .join("");
+    const photos = (t.evidence || [])
+      .map((id, i) =>
+        btn(
+          "Ver foto " + (i + 1),
+          "qc-photo",
+          attr + ' data-file="' + esc(id) + '"',
+          "small",
+        ),
+      )
+      .join("");
+    const actions =
+      S.qualityDesk || S.boot.user.role === "admin"
+        ? btn("Liberar actividad", "qc-approve", attr, "primary") +
+          btn("Regresar a producción", "qc-reject", attr, "qc-return")
+        : "";
+    dialog(
+      "HR-" + esc(t.folio) + " · " + esc(t.title),
+      '<dl class="qc-facts">' +
+        fields
+          .map(
+            ([key, v]) =>
+              "<div><dt>" + esc(key) + "</dt><dd>" + esc(v) + "</dd></div>",
+          )
+          .join("") +
+        "</dl><h3>Instrucción de trabajo</h3>" +
+        line(t.instructions || "Sin instrucción registrada.") +
+        (t.equipment
+          ? "<h3>Equipo y herramientas</h3>" + line(t.equipment)
+          : "") +
+        "<h3>Inspecciones</h3>" +
+        (checks
+          ? "<ul>" + checks + "</ul>"
+          : line("Sin inspecciones adicionales.")) +
+        "<h3>Evidencia de la actividad</h3>" +
+        (photos
+          ? '<div class="actions">' +
+            photos +
+            '</div><div id="qcImage" aria-live="polite"></div>'
+          : line("Sin fotos adjuntas.")),
+      null,
+      actions,
     );
   }
   function decisionHistory(rows) {
@@ -1128,21 +1170,32 @@
   async function qualityAction(action, b) {
     const t = reviewRows().find((t) => t.id === b.dataset.id);
     if (!t) return;
+    if (action === "qc-open") {
+      openReview(t);
+      return;
+    }
     if (action === "qc-photo") {
-      if (!S.qualityDesk && S.boot.user.role !== "admin") {
-        await preview(b.dataset.file);
-        return;
-      }
-      const blob = await api("/quality/" + t.id + "/photo/" + b.dataset.file, {
-        binary: true,
-      });
-      closeDialog.url = URL.createObjectURL(blob);
-      dialog(
-        "Evidencia · HR-" + esc(t.folio),
-        '<img src="' +
+      const panel = $("#qcImage");
+      if (!panel) return;
+      const key = b.dataset.file;
+      panel.dataset.file = key;
+      panel.textContent = "Cargando foto…";
+      const path =
+        S.qualityDesk || S.boot.user.role === "admin"
+          ? "/quality/" + t.id + "/photo/" + key
+          : "/files/" + key;
+      try {
+        const blob = await api(path, { binary: true });
+        if (panel !== $("#qcImage") || panel.dataset.file !== key) return;
+        if (closeDialog.url) URL.revokeObjectURL(closeDialog.url);
+        closeDialog.url = URL.createObjectURL(blob);
+        panel.innerHTML =
+          '<img class="preview-img" src="' +
           closeDialog.url +
-          '" class="preview-img" alt="Evidencia de la actividad">',
-      );
+          '" alt="Evidencia de la actividad">';
+      } catch (e) {
+        if (panel.dataset.file === key) panel.textContent = e.message;
+      }
       return;
     }
     const approve = action === "qc-approve";
@@ -1172,8 +1225,9 @@
             notes: fd.get("notes"),
           },
         }),
-      approve ? "Autorizar y liberar" : "Devolver actividad",
+      approve ? "Confirmar liberación" : "Confirmar regreso a producción",
     );
+    $("#editor").classList.add("qc-confirm");
   }
 
   function generic(kind) {
@@ -2517,9 +2571,19 @@
       closeDialog.url = "";
     }
   }
-  function dialog(title, content, submit) {
+  function dialog(title, content, submit, reviewActions = null) {
     const el = $("#editor");
-    el.innerHTML = `<div class="dialog-head"><h2 id="dialogTitle">${title}</h2>${btn("✕", "close", 'aria-label="Cerrar"', "ghost")}</div><div class="dialog-body">${content}</div>`;
+    el.classList.toggle("qc-dialog", reviewActions !== null);
+    el.classList.remove("qc-confirm");
+    if (
+      closeDialog.url &&
+      reviewActions === null &&
+      !content.includes(closeDialog.url)
+    ) {
+      URL.revokeObjectURL(closeDialog.url);
+      closeDialog.url = "";
+    }
+    el.innerHTML = `<div class="dialog-head"><h2 id="dialogTitle">${title}</h2>${btn("✕", "close", 'aria-label="Cerrar"', "ghost")}</div><div class="dialog-body">${content}</div>${reviewActions ? '<div class="qc-bar">' + reviewActions + "</div>" : ""}`;
     document.body.classList.add("modal-open");
     if (!el.open) el.showModal();
     const form = $("#editForm");
@@ -3429,6 +3493,7 @@
         $("#editForm").dataset.dirty = "true";
       } else if (a === "view") {
         releaseModel();
+        if (S.qualityDesk) return;
         S.view = b.dataset.view;
         S.search = "";
         S.techFilter = "";

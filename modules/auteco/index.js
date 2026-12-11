@@ -3,6 +3,7 @@ const express = require("express");
 const { randomUUID } = require("crypto");
 
 const plant = require("./plant");
+const { stationSequence } = require("./planner");
 const STAGES = [
   "Ingeniería y diseño",
   "Preparación de chasis",
@@ -416,8 +417,9 @@ function register(app, { pool, authRequired }) {
     canAccess(req.user) ||
     (req.user.role === "supervisor" &&
       company(req.user.empresa) === "auteco" &&
-      ((req.method === "GET" &&
-        /^\/quality(?:\/[^/]+\/photo\/[^/]+)?\/?$/.test(req.path)) ||
+      ((req.method === "GET" && req.path === "/bootstrap") ||
+        (req.method === "GET" &&
+          /^\/quality(?:\/[^/]+\/photo\/[^/]+)?\/?$/.test(req.path)) ||
         (req.method === "POST" &&
           /^\/quality\/[^/]+\/decision\/?$/.test(req.path))))
       ? next()
@@ -543,6 +545,36 @@ function register(app, { pool, authRequired }) {
         assert(dep !== id && task(dep), "Referencia de actividad inválida.");
       const nodes = new Map(tasks.map((r) => [r.id, r.data]));
       nodes.set(id, d);
+      const sequence = stationSequence(
+        project,
+        [...nodes].map(([id, data]) => ({ id, data })),
+      );
+      const entering =
+        ["en_proceso", "inspeccion", "liberado"].includes(d.status) &&
+        !["en_proceso", "inspeccion", "liberado"].includes(old?.status);
+      const resequencing =
+        !!old &&
+        (d.processOrder !== old.processOrder ||
+          d.station !== old.station ||
+          d.stage !== old.stage);
+      if (
+        entering ||
+        (resequencing &&
+          ["en_proceso", "inspeccion", "liberado"].includes(d.status))
+      ) {
+        const pending = sequence.waiting.get(id);
+        assert(
+          pending === undefined,
+          "Primero debe liberarse el paso " + pending + " de esta estación.",
+          409,
+        );
+      }
+      const structureChanged =
+        !old ||
+        resequencing ||
+        old.parentId !== d.parentId ||
+        JSON.stringify(old.dependencies) !== JSON.stringify(d.dependencies) ||
+        (old.status === "cancelado" && d.status !== "cancelado");
       for (const field of ["dependencies", "parentId", "execution"]) {
         const visited = new Set(),
           active = new Set();
@@ -556,6 +588,7 @@ function register(app, { pool, authRequired }) {
             field === "execution"
               ? [
                   ...(node?.dependencies || []),
+                  ...(structureChanged ? sequence.prior.get(n) || [] : []),
                   ...[...nodes]
                     .filter(([, value]) => value.parentId === n)
                     .map(([key]) => key),
@@ -775,6 +808,9 @@ function register(app, { pool, authRequired }) {
   router.get(
     "/bootstrap",
     wrap(async (req, res) => {
+      if (req.user.role === "supervisor")
+        return res.json({ qualityOnly: true });
+
       if (restricted(req)) {
         const projects = (
           await pool.query(
@@ -918,6 +954,13 @@ function register(app, { pool, authRequired }) {
     wrap(async (req, res) => {
       const project = await getProject(pool, req.params.id);
       const records = await getRecords(pool, project.id);
+      const sequence = stationSequence(
+        project,
+        records.filter((r) => r.kind === "task"),
+      );
+      for (const r of records)
+        if (r.kind === "task")
+          r.waitingForStep = sequence.waiting.get(r.id) ?? null;
       if (restricted(req)) {
         const own = records.filter((r) => mine(r, req));
         assert(
@@ -1524,7 +1567,7 @@ function register(app, { pool, authRequired }) {
         await pool.query(`SELECT t.id,t.folio,t.version,t.project_id,t.data->>'title' AS title,
       COALESCE(NULLIF(t.data->>'station',''),(SELECT s->>'name' FROM jsonb_array_elements(p.data->'stages') s WHERE s->>'id'=t.data->>'stage' LIMIT 1)) AS station,
       p.data->>'unit' AS unit,COALESCE(u.nombre,t.data->>'owner','') AS technician,t.data->>'instructions' AS instructions,
-      t.data->'evidence' AS evidence,
+      t.data->'processOrder' AS step,t.data->>'start' AS start,t.data->>'end' AS deadline,t.data->>'equipment' AS equipment,t.data->>'priority' AS priority,t.data->'evidence' AS evidence,
       (SELECT COALESCE(jsonb_agg(c.data || jsonb_build_object('id',c.id,'version',c.version) ORDER BY c.folio),'[]'::jsonb) FROM auteco_records c WHERE c.kind='inspection' AND c.project_id=t.project_id AND c.data->>'taskId'=t.id) AS checks,submitted.actor_name AS sender,COALESCE(submitted.created_at,t.updated_at) AS sent_at
       FROM auteco_records t JOIN auteco_projects p ON p.id=t.project_id LEFT JOIN users u ON u.id=t.data->>'technicianId'
       LEFT JOIN LATERAL (SELECT actor_name,created_at FROM auteco_audit a WHERE a.record_id=t.id AND a.after_data->>'status'='inspeccion' AND a.before_data->>'status' IS DISTINCT FROM 'inspeccion' ORDER BY a.id DESC LIMIT 1) submitted ON true
