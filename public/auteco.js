@@ -2759,15 +2759,26 @@
           )
           .join("") +
         "</div>";
+    const configuredStages = stages();
+    const stations = new Set(configuredStages.map((stage) => stage.name));
+    // Keep a previously assigned station available when editing its own sheet.
+    if (d.station) stations.add(d.station);
+    const orders = new Set(configuredStages.map((_, index) => index + 1));
+    orders.add(1);
+    for (const task of records("task")) {
+      if (task.data.station) stations.add(task.data.station);
+      if (task.data.processOrder) orders.add(Number(task.data.processOrder));
+    }
+    if (d.processOrder) orders.add(Number(d.processOrder));
+    const lastOrder = Math.max(...orders);
+    if (lastOrder < 99999) orders.add(lastOrder + 1);
     const basics =
       suggestions +
-      field("processOrder", "Orden en el proceso", d.processOrder || "", {
-        type: "number",
-        min: 1,
-        max: 99999,
+      field("processOrder", "Orden en el proceso", d.processOrder || (r ? "" : 1), {
+        items: [["", "Sin orden asignado"], ...[...orders].sort((a, b) => a - b).map(n => [n, "Paso " + n])],
       }) +
       field("station", "Estación de trabajo", d.station || "", {
-        hint: "Si la dejas vacía se usa la etapa.",
+        items: [["", "Usar la etapa seleccionada"], ...Array.from(stations, name => [name, name])],
       }) +
       field("title", "Actividad", d.title, { required: true, full: true }) +
       field("stage", "Etapa", d.stage || stages()[0]?.id, {
