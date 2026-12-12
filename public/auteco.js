@@ -1017,6 +1017,11 @@
         S.buyFilter="pending";
       },"Enviar a autorización");
   }
+  function requestControls(r){
+    if(!openUnit() || !canSignPurchase()) return "";
+    const attr='data-id="'+esc(r.id)+'"';
+    return btn("Editar solicitud","buy-edit",attr,"small")+btn("Eliminar solicitud","buy-remove",attr,"small");
+  }
   function buyingView(){
     const rows=records("material");
     const filters=[["pending","Por autorizar"],["signed","Autorizadas"],["cancel","Canceladas"]];
@@ -1032,7 +1037,7 @@
           line(d.quantity+" "+d.unit+" · "+(d.needed?"Se requiere "+fmt(d.needed):"Sin fecha requerida"))+
           line(find(d.taskId)?.data.title||"General de la unidad")+line(d.notes||"")+
           '<footer>'+(selected==="signed"?line("Autorizó "+r.approved_name+" · "+purchaseStamp(r.approved_at))+btn("Exportar PDF","purchase-pdf",attr):
-          selected==="pending" && canSignPurchase() && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+'</footer></article>';
+          selected==="pending" && canSignPurchase() && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+requestControls(r)+'</footer></article>';
       }).join("")+'</div>'+(!visible.length?line("Sin solicitudes en esta bandeja."):"");
   }
   function material() {
@@ -1048,7 +1053,7 @@
         ? `<div class="ticket-grid">${list
             .map((r) => {
               const d = r.data;
-              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase() && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
+              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase() && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase()?requestControls(r):btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
             })
             .join("")}</div>`
         : noData(
@@ -3421,7 +3426,7 @@
           log: "Bitácora",
           document: "Documento",
         }[kind],
-      formWrap(fields, extra),
+      formWrap(fields, extra, !!r && kind==="material" && canSignPurchase()),
       async (fd) => {
         const payload = {};
         for (const [k, v] of fd.entries())
@@ -3453,9 +3458,9 @@
           }
         }
         await api(
-          r ? "/records/" + r.id : "/projects/" + S.projectId + "/records",
+          r && kind==="material" && canSignPurchase() ? "/purchases/"+r.id+"/edit" : r ? "/records/" + r.id : "/projects/" + S.projectId + "/records",
           {
-            method: r ? "PATCH" : "POST",
+            method: r && !(kind==="material" && canSignPurchase()) ? "PATCH" : "POST",
             body: r
               ? { version: r.version, data: payload }
               : { kind, data: payload },
@@ -3894,6 +3899,14 @@
           field("quantity","Cantidad utilizada","",{type:"number",required:true,min:0})+
           line("Al confirmar se descuenta del almacén. Registra solo material que aún no tenga una salida."),
           fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
+        return;
+      }
+      if(a==="buy-edit" || a==="buy-remove"){
+        const r=find(b.dataset.id);
+        if(!canSignPurchase() || r?.kind!=="material")return;
+        if(a==="buy-edit") editRecord("material",r);
+        else plantForm("Eliminar solicitud",line("MAT-"+r.folio+" · "+r.data.title)+line("Se retirará de Materiales y Compras y quedará constancia en el historial."),
+          ()=>api("/purchases/"+r.id+"/remove",{method:"POST",body:{version:r.version}}),"Confirmar eliminación",true);
         return;
       }
       if(a==="buy-new"){requestForPurchasing();return;}

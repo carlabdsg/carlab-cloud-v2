@@ -468,7 +468,7 @@ function register(app, { pool, authRequired }) {
         req.path,
       );
     const decide =
-      req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/approve)\/?$/.test(req.path);
+      req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
       (companySupervisor(req.user) && (supervisorRead || decide || (req.method === "GET" && ["/warehouse","/warehouse/news"].includes(req.path)) || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
@@ -1369,6 +1369,7 @@ function register(app, { pool, authRequired }) {
           ).rows[0];
       if (!isNew)
         assert(current && !current.retired_at, "Registro no encontrado.", 404);
+      if (req.route.path === "/purchases/:id/edit") assert(current?.kind==="material","Solicitud no encontrada.",404);
       if (restricted(req))
         assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
       const p = await getProject(
@@ -1546,7 +1547,7 @@ function register(app, { pool, authRequired }) {
       FROM auteco_records m JOIN auteco_projects p ON p.id=m.project_id
       LEFT JOIN auteco_records t ON t.id=m.data->>'taskId' AND t.project_id=m.project_id AND t.kind='task'
       LEFT JOIN users u ON u.id=m.created_by
-      WHERE m.id=$1 AND m.kind='material' AND p.company='auteco'
+      WHERE m.id=$1 AND m.retired_at IS NULL AND m.kind='material' AND p.company='auteco'
       AND ($2::boolean=false OR (t.data->>'technicianId'=$3 AND p.data->>'status'<>'archivado'))`,
         [req.params.id, restricted(req), req.user.id],
       );
@@ -1556,6 +1557,25 @@ function register(app, { pool, authRequired }) {
       res.json(result.rows[0]);
     }),
   );
+  router.post("/purchases/:id/edit",wrap(async(req,res)=>{
+    assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden editar la solicitud.",403);
+    res.json(await saveRecord(req,false));
+  }));
+  router.post("/purchases/:id/remove",wrap(async(req,res)=>{
+    assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden eliminar la solicitud.",403);
+    res.json(await transaction(async db=>{
+      const entry=await db.query("SELECT project_id FROM auteco_records WHERE id=$1 AND kind='material'",[req.params.id]);
+      assert(entry.rowCount,"Solicitud no encontrada.",404);
+      const project=await getProject(db,entry.rows[0].project_id,true);
+      assert(!["archivado","liberado"].includes(project.data.status),"Reabre la unidad antes de modificarla.",409);
+      const row=(await db.query("UPDATE auteco_records SET retired_at=now(),updated_at=now(),version=version+1 WHERE id=$1 AND retired_at IS NULL AND version=$2 RETURNING *",[req.params.id,req.body.version])).rows[0];
+      assert(row,"La solicitud cambió o ya fue eliminada. Actualiza la vista.",409);
+      await db.query("DELETE FROM auteco_supply_blocks WHERE material=$1",[row.id]);
+      await audit(db,req,project.id,row.id,"solicitud_eliminada",row.data,null);
+      await db.query("UPDATE auteco_projects SET updated_at=now() WHERE id=$1",[project.id]);
+      return {id:row.id};
+    }));
+  }));
   router.post(
     "/purchases/:id/approve",
     wrap(async (req, res) => {
@@ -1582,7 +1602,7 @@ function register(app, { pool, authRequired }) {
           ).rows[0];
           assert(
             !["archivado", "liberado"].includes(p.data.status) &&
-              r.data.status !== "cancelado",
+              !r.retired_at && r.data.status !== "cancelado",
             "Solicitud cerrada o cancelada.",
             409,
           );
