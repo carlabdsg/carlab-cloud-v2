@@ -399,6 +399,10 @@ CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT
 CREATE TABLE IF NOT EXISTS auteco_stock_items(id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, unit TEXT NOT NULL, balance NUMERIC NOT NULL DEFAULT 0 CHECK(balance>=0));
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_stock_name ON auteco_stock_items(lower(name),category,lower(unit));
 CREATE TABLE IF NOT EXISTS auteco_stock_moves(id TEXT PRIMARY KEY,item TEXT REFERENCES auteco_stock_items(id) NOT NULL,delta NUMERIC NOT NULL,note TEXT NOT NULL,actor TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE auteco_stock_moves ADD COLUMN IF NOT EXISTS area TEXT;
+ALTER TABLE auteco_stock_moves ADD COLUMN IF NOT EXISTS route_id TEXT REFERENCES auteco_records(id);
+ALTER TABLE auteco_stock_moves ADD COLUMN IF NOT EXISTS project_id TEXT REFERENCES auteco_projects(id);
+CREATE INDEX IF NOT EXISTS auteco_stock_route ON auteco_stock_moves(route_id) WHERE route_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS auteco_floor_supervisors(user_id TEXT PRIMARY KEY REFERENCES users(id), active BOOLEAN NOT NULL, changed_by TEXT NOT NULL, changed_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
 CREATE TABLE IF NOT EXISTS auteco_data_migrations (
@@ -907,8 +911,12 @@ function register(app, { pool, authRequired }) {
   );
   router.get("/warehouse", wrap(async (req,res) => {
     const items = await pool.query("SELECT * FROM auteco_stock_items ORDER BY category,name");
-    const moves = await pool.query("SELECT m.*,i.name,i.unit FROM auteco_stock_moves m JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 100");
-    res.json({items:items.rows,moves:moves.rows});
+    const moves = await pool.query("SELECT m.*,i.name,i.unit,r.folio,p.data->>'unit' AS bus FROM auteco_stock_moves m LEFT JOIN auteco_records r ON r.id=m.route_id LEFT JOIN auteco_projects p ON p.id=m.project_id JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 100");
+    const usage = await pool.query(`SELECT i.id,i.name,i.unit,m.project_id,p.data->>'unit' AS bus,
+      sum(-m.delta) AS used FROM auteco_stock_moves m JOIN auteco_stock_items i ON i.id=m.item
+      JOIN auteco_projects p ON p.id=m.project_id WHERE m.route_id IS NOT NULL
+      GROUP BY i.id,m.project_id,p.id ORDER BY i.name,bus`);
+    res.json({items:items.rows,moves:moves.rows,usage:usage.rows});
   }));
   router.post("/warehouse/items",wrap(async (req,res) => {
     assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
@@ -937,9 +945,24 @@ function register(app, { pool, authRequired }) {
       const stock=await db.query("SELECT id,category FROM auteco_stock_items WHERE id=$1 FOR UPDATE",[item]);
       assert(stock.rowCount,"Artículo no encontrado.",404);
       assert(stock.rows[0].category!=="Herramienta" || Number.isInteger(delta),"Las herramientas se cuentan por piezas enteras.");
-      const inserted=await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id",[id,item,delta,note,req.user.nombre]);
+      const routeId=req.body.routeId || null;
+      let area=null,projectId=null;
+      if(routeId) {
+        assert(delta<0 && stock.rows[0].category==="Insumo","El consumo requiere una salida de insumo.");
+        const route=await db.query(`SELECT r.project_id,COALESCE(NULLIF(trim(r.data->>'station'),''),
+          (SELECT stage->>'name' FROM jsonb_array_elements(p.data->'stages') stage WHERE stage->>'id'=r.data->>'stage' LIMIT 1)) AS area
+          FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id
+          WHERE r.id=$1 AND r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco'
+          FOR SHARE OF r,p`,[routeId]);
+        assert(route.rowCount && route.rows[0].area,"La hoja debe estar vigente y tener estación o etapa.");
+        ({area,project_id:projectId}=route.rows[0]);
+      } else if(delta<0) {
+        area=text(req.body.area || "",120);
+        assert(area,"Selecciona el área de destino.");
+      }
+      const inserted=await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor,area,route_id,project_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id",[id,item,delta,note,req.user.nombre,area,routeId,projectId]);
       if (!inserted.rowCount) {
-        const prior=await db.query("SELECT id FROM auteco_stock_moves WHERE id=$1 AND item=$2 AND delta=$3 AND note=$4 AND actor=$5",[id,item,delta,note,req.user.nombre]);
+        const prior=await db.query("SELECT id FROM auteco_stock_moves WHERE id=$1 AND item=$2 AND delta=$3 AND note=$4 AND actor=$5 AND route_id IS NOT DISTINCT FROM $6 AND (route_id IS NOT NULL OR area IS NOT DISTINCT FROM $7)",[id,item,delta,note,req.user.nombre,routeId,area]);
         assert(prior.rowCount,"Referencia de movimiento utilizada.",409);
         return;
       }

@@ -473,6 +473,8 @@
       openUnit()
     )
       actions.push(btn("Eliminar", "task-remove", idAttr, "small"));
+    if ((S.boot.floorSupervisor || S.boot.user.role==="admin") && d.status!=="cancelado" && openUnit())
+      actions.push(btn("Registrar insumo utilizado","route-usage",idAttr,"small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
     return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">Espera la liberación del paso ' + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
@@ -2740,6 +2742,16 @@
   function warehouseView() {
     const {items=[],moves=[]}=S.warehouse || {};
     const writable=S.boot.user.role==="admin" || S.boot.floorSupervisor;
+    const totals=new Map();
+    for(const row of S.warehouse?.usage || []) {
+      if(!totals.has(row.id)) totals.set(row.id,{name:row.name,unit:row.unit,rows:[],sum:0});
+      const total=totals.get(row.id);
+      total.rows.push(row); total.sum+=Number(row.used);
+    }
+    const report='<section class="panel"><h2>Consumo promedio por autobús</h2>'+line("Por insumo, entre las unidades que registraron uso en una hoja de ruta.")+
+      [...totals.values()].map(t=>'<details><summary>'+esc(t.name)+' · '+esc((t.sum/t.rows.length).toLocaleString("es-MX",{maximumFractionDigits:3}))+' '+esc(t.unit)+'/autobús</summary>'+
+        t.rows.map(r=>line(r.bus+" · "+Number(r.used)+" "+t.unit)).join("")+'</details>').join("")+
+      (!totals.size?line("Sin consumos registrados en hojas de ruta."):"")+'</section>';
     const groups=["Insumo","Herramienta"].map(category=>{
       const rows=items.filter(i=>i.category===category);
       return '<section class="panel"><h2>'+category+'s · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
@@ -2747,8 +2759,8 @@
         (writable?btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Renombrar","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
       ).join("")+'</div>'+(!rows.length?line("Sin artículos registrados."):"")+'</section>';
     }).join("");
-    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",writable?btn("Alta de artículo","stock-new","","primary"):"")+groups+
-      '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+m.note)).join("")+'</details>';
+    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",writable?btn("Alta de artículo","stock-new","","primary"):"")+groups+report+
+      '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+[m.bus,m.folio && "HR-"+m.folio,m.area,m.note].filter(Boolean).join(" · "))).join("")+'</details>';
   }
   function stockForm(action,id) {
     if(action==="stock-new")return plantForm("Alta de artículo",field("name","Artículo","",{required:true})+
@@ -2761,8 +2773,9 @@
     const key=crypto.randomUUID(),type=action==="stock-in"?"entrada":"salida";
     plantForm(type==="entrada"?"Entrada al almacén":"Salida del almacén",line(item.name+" · Disponible: "+item.balance+" "+item.unit)+
       field("quantity","Cantidad ("+esc(item.unit)+")","",{type:"number",required:true,min:0})+
+      (type==="salida"?field("area","Área de destino","",{required:true,items:[["","Selecciona el área"],...new Set([...stages().map(s=>s.name),...records("task").map(r=>r.data.station).filter(Boolean),"Servicios generales"])]}):"")+
       field("note","Referencia, destino o responsable","",{required:true,full:true}),
-      fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),note:fd.get("note")}}),"Registrar movimiento",true);
+      fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),area:fd.get("area"),note:fd.get("note")}}),"Registrar movimiento",true);
   }
   function view() {
     if(S.view==="warehouse") return warehouseView();
@@ -3754,6 +3767,22 @@
         S.directionPriority = "";
         S.view = "attention";
         await load(b.dataset.id);
+        return;
+      }
+      if(a==="route-usage"){
+        const task=find(b.dataset.id);
+        const project=S.projectId;
+        const stock=await api("/warehouse");
+        if(project!==S.projectId || !task)return;
+        const options=stock.items.filter(i=>i.category==="Insumo" && Number(i.balance)>0)
+          .map(i=>[i.id,i.name+" · "+Number(i.balance)+" "+i.unit]);
+        if(!options.length){notify("Sin insumos con existencia disponible.");return;}
+        const id=crypto.randomUUID();
+        plantForm("Consumo de insumo",line([data().unit,"HR-"+task.folio,task.data.title,task.data.station||stageName(task.data.stage)].join(" · "))+
+          field("item","Insumo y existencia","",{required:true,items:[["","Selecciona un insumo"],...options]})+
+          field("quantity","Cantidad utilizada","",{type:"number",required:true,min:0})+
+          line("Al confirmar se descuenta del almacén. Registra solo material que aún no tenga una salida."),
+          fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
         return;
       }
       if (["stock-new","stock-in","stock-out","stock-rename"].includes(a)) {stockForm(a,b.dataset.id);return;}
