@@ -69,6 +69,7 @@
     ["tasks", "☷", "Hojas de ruta"],
     ["planning", "▦", "Planificación"],
     ["board", "▤", "Producción"],
+    ["warehouse","▤","Almacén"],
     ["material", "◇", "Materiales y equipos"],
     ["person", "♙", "Personal"],
     ["inspection", "✓", "Control de calidad"],
@@ -252,6 +253,9 @@
         S.stationFilter = "";
         S.techFilter = "";
       }
+      const warehouse = S.view==="warehouse" ? await api("/warehouse") : null;
+      if(ticket!==S.loadId) return;
+      S.warehouse=warehouse;
       S.qualityData = qualityData;
       S.plant = plantData;
       S.scenario = S.nextScenario?.unit === selected ? S.nextScenario : null;
@@ -267,6 +271,7 @@
   }
   function allowedView(view, boot = S.boot) {
     const role = boot?.user?.role;
+    if (view==="warehouse") return true;
     if (["portfolio","attention"].includes(view)) return ["admin","directivo"].includes(role);
     if (role === "directivo") return ["floor","plant","overview","projects","board","material","inspection","change","model"].includes(view);
     if (boot?.floorSupervisor && ["settings", "history", "log"].includes(view))
@@ -2732,7 +2737,35 @@
     }
   }
 
+  function warehouseView() {
+    const {items=[],moves=[]}=S.warehouse || {};
+    const writable=S.boot.user.role==="admin" || S.boot.floorSupervisor;
+    const groups=["Insumo","Herramienta"].map(category=>{
+      const rows=items.filter(i=>i.category===category);
+      return '<section class="panel"><h2>'+category+'s · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
+        '<article class="card"><h3>'+esc(i.name)+'</h3><h2>'+esc(Number(i.balance))+' <small>'+esc(i.unit)+'</small></h2>'+
+        (writable?btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Renombrar","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
+      ).join("")+'</div>'+(!rows.length?line("Sin artículos registrados."):"")+'</section>';
+    }).join("");
+    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",writable?btn("Alta de artículo","stock-new","","primary"):"")+groups+
+      '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+m.note)).join("")+'</details>';
+  }
+  function stockForm(action,id) {
+    if(action==="stock-new")return plantForm("Alta de artículo",field("name","Artículo","",{required:true})+
+      field("category","Tipo","Insumo",{items:["Insumo","Herramienta"]})+field("unit","Unidad de medida","pieza",{required:true}),
+      fd=>api("/warehouse/items",{method:"POST",body:Object.fromEntries(fd)}),"Crear artículo",true);
+    const item=S.warehouse.items.find(i=>i.id===id);
+    if(!item)return;
+    if(action==="stock-rename")return plantForm("Renombrar artículo",field("name","Nombre",item.name,{required:true}),
+      fd=>api("/warehouse/items",{method:"POST",body:{id:item.id,name:fd.get("name"),category:item.category,unit:item.unit}}),"Guardar nombre",true);
+    const key=crypto.randomUUID(),type=action==="stock-in"?"entrada":"salida";
+    plantForm(type==="entrada"?"Entrada al almacén":"Salida del almacén",line(item.name+" · Disponible: "+item.balance+" "+item.unit)+
+      field("quantity","Cantidad ("+esc(item.unit)+")","",{type:"number",required:true,min:0})+
+      field("note","Referencia, destino o responsable","",{required:true,full:true}),
+      fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),note:fd.get("note")}}),"Registrar movimiento",true);
+  }
   function view() {
+    if(S.view==="warehouse") return warehouseView();
     if (!allowedView(S.view)) S.view = "floor";
     if (S.boot.user.role === "directivo" || ["portfolio","attention"].includes(S.view)) return '<section class="dir-workspace">' + directionView() + '</section>';
     if (isTechnician() && !S.bundle)
@@ -3723,6 +3756,7 @@
         await load(b.dataset.id);
         return;
       }
+      if (["stock-new","stock-in","stock-out","stock-rename"].includes(a)) {stockForm(a,b.dataset.id);return;}
       if (a === "supervisor-list") {
         await configureSupervisors();
         return;
@@ -3785,7 +3819,7 @@
         S.stationFilter = "";
         S.stage = "";
         S.status = "";
-        if (S.view === "inspection") await load();
+        if (["inspection","warehouse"].includes(S.view)) await load();
         else render();
         window.scrollTo(0, 0);
       } else if (a === "menu") $("#sidebar").classList.toggle("open");

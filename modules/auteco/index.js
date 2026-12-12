@@ -396,6 +396,9 @@ CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT 
 ALTER TABLE auteco_files ADD COLUMN IF NOT EXISTS revision_task TEXT REFERENCES auteco_records(id);
 CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS auteco_stock_items(id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, unit TEXT NOT NULL, balance NUMERIC NOT NULL DEFAULT 0 CHECK(balance>=0));
+CREATE UNIQUE INDEX IF NOT EXISTS auteco_stock_name ON auteco_stock_items(lower(name),category,lower(unit));
+CREATE TABLE IF NOT EXISTS auteco_stock_moves(id TEXT PRIMARY KEY,item TEXT REFERENCES auteco_stock_items(id) NOT NULL,delta NUMERIC NOT NULL,note TEXT NOT NULL,actor TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS auteco_floor_supervisors(user_id TEXT PRIMARY KEY REFERENCES users(id), active BOOLEAN NOT NULL, changed_by TEXT NOT NULL, changed_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS auteco_audit_project ON auteco_audit(project_id,id DESC);
 CREATE TABLE IF NOT EXISTS auteco_data_migrations (
@@ -444,7 +447,7 @@ function register(app, { pool, authRequired }) {
     company(user.empresa) === "auteco";
   router.use(authRequired, (req, res, next) => {
     if (req.user.role === "directivo") {
-      const permitted = /^\/(bootstrap|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
+      const permitted = /^\/(bootstrap|warehouse|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
       return canAccess(req.user) && req.method === "GET" && permitted
         ? next() : res.status(403).json({error: "Directivo tiene acceso de consulta a planta."});
     }
@@ -457,7 +460,7 @@ function register(app, { pool, authRequired }) {
       req.method === "POST" && /^\/quality\/[^/]+\/decision\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
-      (companySupervisor(req.user) && (supervisorRead || decide))
+      (companySupervisor(req.user) && (supervisorRead || decide || (req.method === "GET" && req.path === "/warehouse") || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
     )
       return next();
     return res.status(403).json({ error: "Acceso reservado a AUTECO." });
@@ -833,7 +836,7 @@ function register(app, { pool, authRequired }) {
   router.use((req, res, next) => {
     if (!restricted(req)) return next();
     const safe =
-      (req.method === "GET" && req.path === "/plant-pulse") ||
+      (req.method === "GET" && ["/plant-pulse","/warehouse"].includes(req.path)) ||
       (req.method === "GET" &&
         /^\/plant\/[^/]+\/(state|reference\/[^/]+)$/.test(req.path)) ||
       (req.method === "POST" &&
@@ -902,6 +905,49 @@ function register(app, { pool, authRequired }) {
       res.json({ enabled: req.body.enabled });
     }),
   );
+  router.get("/warehouse", wrap(async (req,res) => {
+    const items = await pool.query("SELECT * FROM auteco_stock_items ORDER BY category,name");
+    const moves = await pool.query("SELECT m.*,i.name,i.unit FROM auteco_stock_moves m JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 100");
+    res.json({items:items.rows,moves:moves.rows});
+  }));
+  router.post("/warehouse/items",wrap(async (req,res) => {
+    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
+    const {category}=req.body, name=text(req.body.name,120), unit=text(req.body.unit,25);
+    assert(name && unit && ["Insumo","Herramienta"].includes(category),"Revisa el nombre, tipo y unidad.");
+    if (req.body.id) {
+      try {
+        const saved=await pool.query("UPDATE auteco_stock_items SET name=$2 WHERE id=$1 RETURNING id",[req.body.id,name]);
+        assert(saved.rowCount,"Artículo no encontrado.",404);
+        return res.json(saved.rows[0]);
+      } catch(e) {
+        if(e.code==="23505") throw error("Ese artículo ya existe.",409);
+        throw e;
+      }
+    }
+    const item=await pool.query("INSERT INTO auteco_stock_items(id,name,category,unit) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,category,unit]);
+    assert(item.rowCount,"Ese artículo ya existe.",409);
+    res.status(201).json(item.rows[0]);
+  }));
+  router.post("/warehouse/moves",wrap(async (req,res) => {
+    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
+    const {id,item,type,quantity}=req.body, note=text(req.body.note,300);
+    assert(typeof id==="string" && /^[a-f0-9-]{36}$/i.test(id) && typeof item==="string" && note && ["entrada","salida"].includes(type) && /^\d{1,9}(\.\d{1,3})?$/.test(String(quantity)) && Number(quantity)>0,"Revisa cantidad y referencia.");
+    const delta=Number(quantity)*(type==="entrada"?1:-1);
+    await transaction(async db=>{
+      const stock=await db.query("SELECT id,category FROM auteco_stock_items WHERE id=$1 FOR UPDATE",[item]);
+      assert(stock.rowCount,"Artículo no encontrado.",404);
+      assert(stock.rows[0].category!=="Herramienta" || Number.isInteger(delta),"Las herramientas se cuentan por piezas enteras.");
+      const inserted=await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id",[id,item,delta,note,req.user.nombre]);
+      if (!inserted.rowCount) {
+        const prior=await db.query("SELECT id FROM auteco_stock_moves WHERE id=$1 AND item=$2 AND delta=$3 AND note=$4 AND actor=$5",[id,item,delta,note,req.user.nombre]);
+        assert(prior.rowCount,"Referencia de movimiento utilizada.",409);
+        return;
+      }
+      const changed=await db.query("UPDATE auteco_stock_items SET balance=balance+$2 WHERE id=$1 AND balance+$2>=0 RETURNING balance",[item,delta]);
+      assert(changed.rowCount,"Existencia insuficiente.",409);
+    });
+    res.json({id});
+  }));
   router.get("/direction/:id", wrap(async (req, res) => {
     assert(["admin", "directivo"].includes(req.user.role), "Consulta reservada a Dirección.", 403);
     const project = await getProject(pool, req.params.id);
