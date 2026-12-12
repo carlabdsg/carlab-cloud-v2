@@ -294,6 +294,7 @@ function clean(kind, raw, old = {}) {
       "equipo",
       "consumible",
       "componente",
+      "refaccion",
       "servicio",
     ]);
     assert(
@@ -388,6 +389,7 @@ CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
 CREATE TABLE IF NOT EXISTS auteco_records(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),kind TEXT NOT NULL CHECK(kind IN ('task','material','person','inspection','change','log','document')),folio BIGSERIAL UNIQUE,data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS retired_at TIMESTAMPTZ;
+ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS supervisor_signed BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_by TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_name TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
@@ -397,6 +399,9 @@ ALTER TABLE auteco_files ADD COLUMN IF NOT EXISTS revision_task TEXT REFERENCES 
 CREATE INDEX IF NOT EXISTS auteco_files_project ON auteco_files(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_audit(id BIGSERIAL PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),record_id TEXT,actor TEXT NOT NULL,actor_name TEXT NOT NULL,action TEXT NOT NULL,before_data JSONB,after_data JSONB,created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS auteco_stock_items(id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, unit TEXT NOT NULL, balance NUMERIC NOT NULL DEFAULT 0 CHECK(balance>=0));
+ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS minimum NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS target NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS pack NUMERIC NOT NULL DEFAULT 1;
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_stock_name ON auteco_stock_items(lower(name),category,lower(unit));
 CREATE TABLE IF NOT EXISTS auteco_stock_moves(id TEXT PRIMARY KEY,item TEXT REFERENCES auteco_stock_items(id) NOT NULL,delta NUMERIC NOT NULL,note TEXT NOT NULL,actor TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 ALTER TABLE auteco_stock_moves ADD COLUMN IF NOT EXISTS area TEXT;
@@ -451,7 +456,7 @@ function register(app, { pool, authRequired }) {
     company(user.empresa) === "auteco";
   router.use(authRequired, (req, res, next) => {
     if (req.user.role === "directivo") {
-      const permitted = /^\/(bootstrap|warehouse|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
+      const permitted = /^\/(bootstrap|warehouse(?:\/news)?|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
       return canAccess(req.user) && req.method === "GET" && permitted
         ? next() : res.status(403).json({error: "Directivo tiene acceso de consulta a planta."});
     }
@@ -461,10 +466,10 @@ function register(app, { pool, authRequired }) {
         req.path,
       );
     const decide =
-      req.method === "POST" && /^\/quality\/[^/]+\/decision\/?$/.test(req.path);
+      req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/approve)\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
-      (companySupervisor(req.user) && (supervisorRead || decide || (req.method === "GET" && req.path === "/warehouse") || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
+      (companySupervisor(req.user) && (supervisorRead || decide || (req.method === "GET" && ["/warehouse","/warehouse/news"].includes(req.path)) || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
     )
       return next();
     return res.status(403).json({ error: "Acceso reservado a AUTECO." });
@@ -840,7 +845,7 @@ function register(app, { pool, authRequired }) {
   router.use((req, res, next) => {
     if (!restricted(req)) return next();
     const safe =
-      (req.method === "GET" && ["/plant-pulse","/warehouse"].includes(req.path)) ||
+      (req.method === "GET" && ["/plant-pulse","/warehouse","/warehouse/news"].includes(req.path)) ||
       (req.method === "GET" &&
         /^\/plant\/[^/]+\/(state|reference\/[^/]+)$/.test(req.path)) ||
       (req.method === "POST" &&
@@ -909,6 +914,17 @@ function register(app, { pool, authRequired }) {
       res.json({ enabled: req.body.enabled });
     }),
   );
+  router.get("/warehouse/news",wrap(async(req,res)=>{
+    const shortages=await pool.query("SELECT id,name,unit,balance,minimum,target,pack FROM auteco_stock_items WHERE target>balance AND balance<=minimum ORDER BY balance NULLS FIRST,name");
+    const changes=await pool.query("SELECT m.id,m.created_at,i.name,i.unit,m.delta,m.actor FROM auteco_stock_moves m JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 12");
+    const events=await pool.query(`SELECT a.id,a.action,a.created_at,p.data->>'unit' AS unit,
+      COALESCE(a.after_data->>'title',r.data->>'title','') AS title
+      FROM auteco_audit a JOIN auteco_projects p ON p.id=a.project_id LEFT JOIN auteco_records r ON r.id=a.record_id
+      WHERE p.company='auteco' AND a.action IN ('calidad_autorizada','calidad_devuelta','revision_propuesta','solicitud_por_bloqueo')
+      AND ($1::boolean=false OR (r.kind='task' AND r.data->>'technicianId'=$2))
+      ORDER BY a.id DESC LIMIT 10`,[restricted(req),req.user.id]);
+    res.json({shortages:shortages.rows,changes:changes.rows,events:events.rows});
+  }));
   router.get("/warehouse", wrap(async (req,res) => {
     const items = await pool.query("SELECT * FROM auteco_stock_items ORDER BY category,name");
     const moves = await pool.query("SELECT m.*,i.name,i.unit,r.folio,p.data->>'unit' AS bus FROM auteco_stock_moves m LEFT JOIN auteco_records r ON r.id=m.route_id LEFT JOIN auteco_projects p ON p.id=m.project_id JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 100");
@@ -922,6 +938,18 @@ function register(app, { pool, authRequired }) {
     assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
     const {category}=req.body, name=text(req.body.name,120), unit=text(req.body.unit,25);
     assert(name && unit && ["Insumo","Herramienta"].includes(category),"Revisa el nombre, tipo y unidad.");
+    const replenishment=["minimum","target","pack"].map((key,index)=>{
+      const value=req.body[key] ?? (index===2?1:0);
+      assert(/^\d{1,9}(\.\d{1,3})?$/.test(String(value)),"Revisa las cantidades de reposición.");
+      return Number(value);
+    });
+    const [minimum,target,pack]=replenishment;
+    assert(pack>0 && target>=minimum,"La meta debe cubrir el mínimo y la presentación debe ser positiva.");
+    if(req.body.configure){
+      const changed=await pool.query("UPDATE auteco_stock_items SET minimum=$2,target=$3,pack=$4 WHERE id=$1 RETURNING id",[req.body.id,minimum,target,pack]);
+      assert(changed.rowCount,"Artículo no encontrado.",404);
+      return res.json(changed.rows[0]);
+    }
     if (req.body.id) {
       try {
         const saved=await pool.query("UPDATE auteco_stock_items SET name=$2 WHERE id=$1 RETURNING id",[req.body.id,name]);
@@ -932,9 +960,15 @@ function register(app, { pool, authRequired }) {
         throw e;
       }
     }
-    const item=await pool.query("INSERT INTO auteco_stock_items(id,name,category,unit) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,category,unit]);
-    assert(item.rowCount,"Ese artículo ya existe.",409);
-    res.status(201).json(item.rows[0]);
+    const opening=req.body.opening ?? 0;
+    assert(/^\d{1,9}(\.\d{1,3})?$/.test(String(opening)) && (category!=="Herramienta" || Number.isInteger(Number(opening))),"Conteo inicial inválido.");
+    const saved=await transaction(async db=>{
+      const item=await db.query("INSERT INTO auteco_stock_items(id,name,category,unit,minimum,target,pack,balance) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,category,unit,minimum,target,pack,opening]);
+      assert(item.rowCount,"Ese artículo ya existe.",409);
+      if(Number(opening)>0) await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor) VALUES($1,$2,$3,'Conteo inicial',$4)",[randomUUID(),item.rows[0].id,opening,req.user.nombre]);
+      return item.rows[0];
+    });
+    res.status(201).json(saved);
   }));
   router.post("/warehouse/moves",wrap(async (req,res) => {
     assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
@@ -1404,7 +1438,10 @@ function register(app, { pool, authRequired }) {
           !!old?.approved_at &&
           (d.status === "cancelado" ||
             signedFields.some((k) => (d[k] ?? "") !== (old.data[k] ?? "")));
-        if (invalidateApproval && d.status === "autorizado")
+        const advancing = ["en_adquisicion","parcial","entregado"].includes(d.status) && d.status!==old?.data.status;
+        if (advancing || d.received>(old?.data.received||0) || d.delivered>(old?.data.delivered||0))
+          assert(old?.supervisor_signed && !invalidateApproval,"Supervisión debe autorizar la solicitud antes de comprar o recibir.",409);
+        if (invalidateApproval && d.status!=="cancelado")
           d.status = "solicitado";
       }
       await validateRecord(db, p, records, kind, d, id, req.user, old?.data);
@@ -1443,7 +1480,7 @@ function register(app, { pool, authRequired }) {
         await db.query("DELETE FROM auteco_supply_blocks WHERE task=$1", [id]);
       if (invalidateApproval) {
         await db.query(
-          "UPDATE auteco_records SET approved_by=NULL,approved_name=NULL,approved_at=NULL WHERE id=$1",
+          "UPDATE auteco_records SET supervisor_signed=false,approved_by=NULL,approved_name=NULL,approved_at=NULL WHERE id=$1",
           [id],
         );
         await audit(
@@ -1500,7 +1537,7 @@ function register(app, { pool, authRequired }) {
     "/purchases/:id",
     wrap(async (req, res) => {
       const result = await pool.query(
-        `SELECT m.id,m.folio,m.version,m.data,m.created_at,m.approved_name,m.approved_at,
+        `SELECT m.id,m.folio,m.version,m.data,m.created_at,m.supervisor_signed,m.approved_name,m.approved_at,
       p.data->>'unit' AS unit,p.data->>'title' AS project,t.data->>'title' AS task,
       COALESCE((SELECT a.actor_name FROM auteco_audit a WHERE a.project_id=m.project_id AND a.record_id=m.id AND a.action IN ('material_creado','solicitud_por_bloqueo') ORDER BY a.id LIMIT 1),u.nombre) AS requester
       FROM auteco_records m JOIN auteco_projects p ON p.id=m.project_id
@@ -1511,6 +1548,7 @@ function register(app, { pool, authRequired }) {
         [req.params.id, restricted(req), req.user.id],
       );
       assert(result.rows[0], "Solicitud no disponible.", 404);
+      if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Supervisión debe autorizar antes de exportar.",409);
       res.json(result.rows[0]);
     }),
   );
@@ -1518,8 +1556,8 @@ function register(app, { pool, authRequired }) {
     "/purchases/:id/approve",
     wrap(async (req, res) => {
       assert(
-        req.user.role === "admin",
-        "Solo Admin puede aprobar para Compras.",
+        !!req.floorSupervisor,
+        "Se requiere autorización de Supervisión de AUTECO.",
         403,
       );
       res.json(
@@ -1549,12 +1587,12 @@ function register(app, { pool, authRequired }) {
             "La solicitud cambió. Actualiza antes de aprobar.",
             409,
           );
-          if (r.approved_at) return r;
+          if (r.supervisor_signed && r.approved_at) return r;
           const state =
             r.data.status === "solicitado" ? "autorizado" : r.data.status;
           const updated = (
             await db.query(
-              "UPDATE auteco_records SET approved_by=$2,approved_name=$3,approved_at=now(),data=$4,version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
+              "UPDATE auteco_records SET supervisor_signed=true,approved_by=$2,approved_name=$3,approved_at=now(),data=$4,version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
               [
                 r.id,
                 req.user.id,

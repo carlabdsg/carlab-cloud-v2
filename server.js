@@ -853,7 +853,7 @@ async function authRequired(req, res, next) {
   if (req.user.role === 'supervisor') {
     if (!String(req.user.empresa || '').trim()) return res.status(403).json({ error: 'Tu cuenta de supervisor necesita una empresa asignada.' });
     const quotationDecision = req.method === 'POST' && /^\/api\/report-quotes\/[^/]+\/decision\/?$/.test(accessPath);
-    const autecoDecision = req.method === 'POST' && String(req.user.empresa).trim().toLowerCase() === 'auteco' && /^\/api\/auteco\/quality\/[^/]+\/decision\/?$/.test(accessPath);
+    const autecoDecision = req.method === 'POST' && String(req.user.empresa).trim().toLowerCase() === 'auteco' && /^\/api\/auteco\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/approve)\/?$/.test(accessPath);
     if (!['GET', 'HEAD'].includes(req.method) && !quotationDecision && !autecoDecision && !(req.method === "POST" && String(req.user.empresa).trim().toLowerCase() === "auteco" && /^\/api\/auteco\/warehouse\/(items|moves)\/?$/.test(accessPath))) return res.status(403).json({ error: 'Acceso de solo consulta. Únicamente puedes aceptar o rechazar cotizaciones.' });
   }
   next();
