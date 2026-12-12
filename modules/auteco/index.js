@@ -393,6 +393,8 @@ ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS supervisor_signed BOOLEAN NO
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_by TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_name TEXT;
 ALTER TABLE auteco_records ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+UPDATE auteco_records SET supervisor_signed=true WHERE kind='material' AND supervisor_signed=false
+  AND approved_by IS NOT NULL AND approved_at IS NOT NULL AND data->>'status'<>'cancelado';
 CREATE INDEX IF NOT EXISTS auteco_records_project ON auteco_records(project_id,kind);
 CREATE TABLE IF NOT EXISTS auteco_files(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES auteco_projects(id),name TEXT NOT NULL,mime TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('evidence','document','model')),label TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',bytes BYTEA NOT NULL,size INTEGER NOT NULL,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now());
 ALTER TABLE auteco_files ADD COLUMN IF NOT EXISTS revision_task TEXT REFERENCES auteco_records(id);
@@ -1440,7 +1442,7 @@ function register(app, { pool, authRequired }) {
             signedFields.some((k) => (d[k] ?? "") !== (old.data[k] ?? "")));
         const advancing = ["en_adquisicion","parcial","entregado"].includes(d.status) && d.status!==old?.data.status;
         if (advancing || d.received>(old?.data.received||0) || d.delivered>(old?.data.delivered||0))
-          assert(old?.supervisor_signed && !invalidateApproval,"Supervisión debe autorizar la solicitud antes de comprar o recibir.",409);
+          assert(old?.supervisor_signed && !invalidateApproval,"Admin o Supervisión debe autorizar la solicitud antes de comprar o recibir.",409);
         if (invalidateApproval && d.status!=="cancelado")
           d.status = "solicitado";
       }
@@ -1533,6 +1535,7 @@ function register(app, { pool, authRequired }) {
     });
   }
   // The paper copy is built from persisted data, including historical creator names.
+  const canAuthorizePurchase = req => req.user.role === "admin" || !!req.floorSupervisor;
   router.get(
     "/purchases/:id",
     wrap(async (req, res) => {
@@ -1548,7 +1551,8 @@ function register(app, { pool, authRequired }) {
         [req.params.id, restricted(req), req.user.id],
       );
       assert(result.rows[0], "Solicitud no disponible.", 404);
-      if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Supervisión debe autorizar antes de exportar.",409);
+      if(req.query.export==="1") assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden exportar para Compras.",403);
+      if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Admin o Supervisión debe autorizar antes de exportar.",409);
       res.json(result.rows[0]);
     }),
   );
@@ -1556,8 +1560,8 @@ function register(app, { pool, authRequired }) {
     "/purchases/:id/approve",
     wrap(async (req, res) => {
       assert(
-        !!req.floorSupervisor,
-        "Se requiere autorización de Supervisión de AUTECO.",
+        canAuthorizePurchase(req),
+        "Solo Admin o Supervisión de AUTECO pueden autorizar.",
         403,
       );
       res.json(

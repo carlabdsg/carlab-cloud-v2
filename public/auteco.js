@@ -131,8 +131,9 @@
     "plant-fix",
     "plant-trial",
   ]);
+  const canSignPurchase = () => S.boot?.user?.role === "admin" || !!S.boot?.floorSupervisor;
   const btn = (label, action, extra = "", cls = "") =>
-    S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action)
+    (["purchase-pdf","purchase-approve","plant-receipt"].includes(action) && !canSignPurchase()) || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
       ? ""
       : `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const opt = (value, label, selected) =>
@@ -859,7 +860,7 @@
     }).format(new Date(value));
   }
   function purchasePDF(record) {
-    if (!record.supervisor_signed || !record.approved_at || record.data.status==="cancelado") throw Error("Falta autorización vigente de Supervisión.");
+    if (!record.supervisor_signed || !record.approved_at || record.data.status==="cancelado") throw Error("Falta autorización vigente de Admin o Supervisión.");
     const doc = new window.jspdf.jsPDF({ unit: "mm", format: "letter" }),
       width = doc.internal.pageSize.getWidth(),
       left = 17;
@@ -942,7 +943,7 @@
     doc.setFontSize(9);
     doc.setDrawColor(155);
     const step=(width-2*left)/3;
-    ["Solicitante","Supervisión · autorizó","Compras · recibió"].forEach((label,n)=>{
+    ["Solicitante","Autorizó · nombre y firma","Compras · recibió"].forEach((label,n)=>{
       const x=left+n*step;
       doc.line(x,y+16,x+step-5,y+16);
       doc.text(label,x,y+22);
@@ -1014,7 +1015,7 @@
       async fd=>{
         await api("/projects/"+projectId+"/records",{method:"POST",body:{kind:"material",data:Object.fromEntries(fd)}});
         S.buyFilter="pending";
-      },"Enviar a Supervisión");
+      },"Enviar a autorización");
   }
   function buyingView(){
     const rows=records("material");
@@ -1031,7 +1032,7 @@
           line(d.quantity+" "+d.unit+" · "+(d.needed?"Se requiere "+fmt(d.needed):"Sin fecha requerida"))+
           line(find(d.taskId)?.data.title||"General de la unidad")+line(d.notes||"")+
           '<footer>'+(selected==="signed"?line("Autorizó "+r.approved_name+" · "+purchaseStamp(r.approved_at))+btn("Exportar PDF","purchase-pdf",attr):
-          selected==="pending" && S.boot.floorSupervisor && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+'</footer></article>';
+          selected==="pending" && canSignPurchase() && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+'</footer></article>';
       }).join("")+'</div>'+(!visible.length?line("Sin solicitudes en esta bandeja."):"");
   }
   function material() {
@@ -1047,7 +1048,7 @@
         ? `<div class="ticket-grid">${list
             .map((r) => {
               const d = r.data;
-              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${S.boot.floorSupervisor && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
+              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase() && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
             })
             .join("")}</div>`
         : noData(
