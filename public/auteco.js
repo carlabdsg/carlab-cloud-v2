@@ -71,6 +71,8 @@
     ["planning", "▦", "Planificación"],
     ["board", "▤", "Producción"],
     ["buying","▤","Compras"],
+    ["orders","◷","Pedidos y entregas"],
+    ["prices","◇","Proveedores y precios"],
     ["warehouse","▤","Almacén"],
     ["material", "◇", "Materiales y equipos"],
     ["person", "♙", "Personal"],
@@ -131,9 +133,9 @@
     "plant-fix",
     "plant-trial",
   ]);
-  const canSignPurchase = () => S.boot?.user?.role === "admin" || !!S.boot?.floorSupervisor;
+  const canManageRequest = () => S.boot?.user?.role === "admin" || !!S.boot?.floorSupervisor;
   const btn = (label, action, extra = "", cls = "") =>
-    (["purchase-pdf","purchase-approve","plant-receipt"].includes(action) && !canSignPurchase()) || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
+    (["purchase-pdf","purchase-approve","plant-receipt"].includes(action) && S.boot?.user.role!=="compras") || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
       ? ""
       : `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const opt = (value, label, selected) =>
@@ -223,10 +225,12 @@
         boot.canReviewQuality
       )
         S.view = "inspection";
+      const desk={compras:"buying",almacen:"warehouse"}[boot.user.role];
+      if (desk && !allowedView(S.view,boot)) S.view=desk;
       if (!allowedView(S.view, boot))
         S.view = boot.floorSupervisor ? "inspection" : "floor";
       const qr = !S.boot ? qrEntry() : "";
-      if (qr) {
+      if (qr && !desk) {
         if (!boot.projects.some((p) => p.id === qr))
           throw Error(
             "Esta unidad no está asignada a tu cuenta o ya está archivada.",
@@ -242,8 +246,8 @@
         "";
       const [bundle, plantData, qualityData] = selected
         ? await Promise.all([
-            boot.user.role === "directivo" ? api("/direction/" + selected) : api("/projects/" + selected),
-            boot.user.role === "directivo" ? null : api("/plant/" + selected + "/state"),
+            boot.user.role==="almacen" ? null : boot.user.role === "compras" ? api("/buying-units/"+selected) : boot.user.role === "directivo" ? api("/direction/" + selected) : api("/projects/" + selected),
+            desk || boot.user.role === "directivo" ? null : api("/plant/" + selected + "/state"),
             boot.canReviewQuality && S.view === "inspection"
               ? api("/quality")
               : null,
@@ -257,6 +261,10 @@
       }
       const warehouse = S.view==="warehouse" ? await api("/warehouse") : null;
       if(ticket!==S.loadId) return;
+      const logistics=["admin","compras","almacen"].includes(boot.user.role)||boot.floorSupervisor;
+      const procurement=logistics && ["warehouse","buying","prices","orders"].includes(S.view)?await api("/procurement"):null;
+      if(ticket!==S.loadId)return;
+      S.procurement=procurement;
       S.warehouse=warehouse;
       S.qualityData = qualityData;
       S.plant = plantData;
@@ -267,13 +275,16 @@
       S.bundle = bundle;
       releaseModel();
       render();
-      stockNews().catch(()=>{});
+      if(!desk) stockNews().catch(()=>{});
     } finally {
       if (ticket === S.loadId) $("#app")?.setAttribute("aria-busy", "false");
     }
   }
   function allowedView(view, boot = S.boot) {
     const role = boot?.user?.role;
+    if(role==="compras") return ["buying","orders","prices"].includes(view);
+    if(role==="almacen") return view==="warehouse";
+    if(["orders","prices"].includes(view)) return false;
     if (view==="warehouse") return true;
     if (["portfolio","attention"].includes(view)) return ["admin","directivo"].includes(role);
     if (role === "directivo") return ["floor","plant","overview","projects","board","material","inspection","change","model"].includes(view);
@@ -297,7 +308,7 @@
       )
       .join(
         "",
-      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" ${u.role==="almacen"?"hidden":""} aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${["compras","almacen"].includes(u.role)?"":btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role==="almacen" ? "Almacén · AUTECO" : u.role==="compras" ? "Compras · AUTECO" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
     try {
@@ -543,6 +554,11 @@
           ))
     );
   }
+  function routeSupplies(r){
+    if(!r?.supplies?.length)return "";
+    return '<section class="field full"><h3>Requisiciones de esta hoja</h3>'+r.supplies.map(l=>line("RQ-"+l.folio+" · "+l.name+" · "+rqStages[l.stage])+
+      line("Solicitado "+l.requested+" · Reservado "+l.reserved+" · Recibido "+l.received+" · "+(l.category==="Herramienta"?"En préstamo ":"Consumo neto ")+Number((l.issued-l.returned).toFixed(3))+" "+l.unit)).join("")+'</section>';
+  }
   function techDetail(r) {
     const d = r.data;
     const files = S.bundle.files.filter((f) =>
@@ -573,7 +589,7 @@
               "</p>",
           )
           .join("") || "<p>Sin solicitudes.</p>"
-      }${kitSummary(r.id)}${revisionBlock(r.id)}${plantState()
+      }${routeSupplies(r)}${kitSummary(r.id)}${revisionBlock(r.id)}${plantState()
         .checks.filter((c) => c.task === r.id)
         .map(checkCard)
         .join(
@@ -860,7 +876,7 @@
     }).format(new Date(value));
   }
   function purchasePDF(record) {
-    if (!record.supervisor_signed || !record.approved_at || record.data.status==="cancelado") throw Error("Falta autorización vigente de Admin o Supervisión.");
+    if (!record.supervisor_signed || !record.approved_at || record.data.status==="cancelado") throw Error("Falta autorización vigente de Compras.");
     const doc = new window.jspdf.jsPDF({ unit: "mm", format: "letter" }),
       width = doc.internal.pageSize.getWidth(),
       left = 17;
@@ -922,6 +938,7 @@
       ["Especificaciones", d.notes || "Sin observaciones."],
     ]);
     const approved = !!record.approved_at && d.status !== "cancelado";
+    if(d.unitPrice!=null) group("Cotización en MXN",[["Proveedor",d.supplier],["Precio unitario",mxn(d.unitPrice)],["Importe",mxn(d.unitPrice*d.quantity)]]);
     group("Registro de la solicitud", [
       ["Solicitó", record.requester || "Sin nombre registrado"],
       ["Fecha y hora de solicitud", purchaseStamp(record.created_at)],
@@ -984,7 +1001,7 @@
           "</p><p>" + esc(receipt.data.category==="refaccion"?"Refacción":receipt.data.category) +
           " · " + esc(receipt.task || "General de la unidad") + "</p><p>Fecha requerida: " +
           esc(receipt.data.needed || "Sin fecha") + "</p><p>" + esc(receipt.data.notes || "Sin especificaciones adicionales.") +
-          "</p><p>Solicitó " +
+          "</p><p>"+esc(quoteText(receipt.data))+"</p><p>Solicitó " +
           esc(receipt.requester || "Sin registro") +
           " el " +
           esc(purchaseStamp(receipt.created_at)) +
@@ -1013,14 +1030,136 @@
       field("taskId","Destino en hoja de ruta","",{items:taskOptions()})+
       field("notes","Especificación, medida y uso previsto","",{type:"textarea",full:true}),
       async fd=>{
-        await api("/projects/"+projectId+"/records",{method:"POST",body:{kind:"material",data:Object.fromEntries(fd)}});
+        await api(S.boot.user.role==="compras"?"/buying-units/"+projectId+"/request":"/projects/"+projectId+"/records",{method:"POST",body:{kind:"material",data:Object.fromEntries(fd)}});
         S.buyFilter="pending";
       },"Enviar a autorización");
   }
   function requestControls(r){
-    if(!openUnit() || !canSignPurchase()) return "";
+    if(!openUnit() || !canManageRequest()) return "";
     const attr='data-id="'+esc(r.id)+'"';
     return btn("Editar solicitud","buy-edit",attr,"small")+btn("Eliminar solicitud","buy-remove",attr,"small");
+  }
+  const mxn=value=>Number(value).toLocaleString("es-MX",{style:"currency",currency:"MXN"});
+  function quoteText(d){
+    return d.unitPrice==null ? "Por cotizar" : d.supplier+" · "+mxn(d.unitPrice)+" / "+d.unit+" · Importe "+mxn(d.unitPrice*d.quantity)+" MXN";
+  }
+  function buyerDesk(){
+    const orders=S.view==="orders";
+    const rows=records("material").filter(r=>orders ? r.supervisor_signed && r.data.status!=="cancelado" : r.data.supplier);
+    return heading(orders?"Pedidos y entregas":"Proveedores y precios",orders?"Solicitudes autorizadas de la unidad seleccionada.":"Cotizaciones registradas para la unidad seleccionada.")+
+      '<div class="ticket-grid">'+rows.map(r=>{
+        const d=r.data;
+        return '<article class="work-ticket"><header><small>MAT-'+esc(r.folio)+'</small>'+status(d.status)+'</header><h3>'+esc(d.title)+'</h3>'+line(quoteText(d))+
+          (orders?line("Recibido: "+(d.received||0)+" de "+d.quantity+" "+d.unit)+(d.orderRef?line("Pedido "+d.orderRef+" · Entrega "+fmt(d.promised)):"")+
+            (openUnit() && d.status==="autorizado"?btn("Registrar pedido","buyer-order",'data-id="'+esc(r.id)+'"',"primary"):""):"")+'</article>';
+      }).join("")+'</div>'+(!rows.length?line(orders?"Sin solicitudes autorizadas para esta unidad.":"Todavía no hay precios registrados para esta unidad."):"");
+  }
+  const rqRole=()=>S.boot.user.role;
+  const rqCanRequest=()=>["almacen","admin"].includes(rqRole())||S.boot.floorSupervisor;
+  const rqStages={pendiente:"Por autorizar",autorizada:"Autorizada por pedir",pedida:"Pedido abierto",parcial:"Entrega parcial",recibida:"Recepción completa",existencia:"Cubierta en almacén","aclaración":"Requiere aclaración",rechazada:"Compra rechazada",retirada:"Partida retirada"};
+  const rqActions={amend:"Corrigió cantidad",withdraw:"Retiró partida",offer:"Cotizó",authorize:"Autorizó",order:"Registró pedido",receive:"Recibió",issue:"Surtió",return:"Registró devolución",reject:"Rechazó",clarify:"Pidió aclaración",resubmit:"Respondió aclaración"};
+  function procurementView(){
+    const warehouse=S.view==="warehouse",buyer=rqRole()==="compras",prices=S.view==="prices";
+    const entries=S.procurement.requests.flatMap(r=>r.data.lines.map(l=>({r,l})));
+    const lanes=warehouse?[["supply","Por surtir",l=>l.reserved>0],["incoming","Por recibir",l=>["pedida","parcial"].includes(l.stage)],["loans","Herramientas en préstamo",l=>l.category==="Herramienta"&&l.issued>l.returned],["low","Bajo mínimo",()=>false]]:
+      [["pending","Por autorizar",l=>l.stage==="pendiente"],["ready","Autorizadas por pedir",l=>l.stage==="autorizada"],["follow","En seguimiento",l=>["pedida","parcial"].includes(l.stage)]];
+    const filter=S.rqFilter?.view===S.view?S.rqFilter.key:(S.view==="orders"?"follow":"all");
+    const active=lanes.find(lane=>lane[0]===filter);
+    const low=(S.warehouse?.items||[]).filter(i=>restock(i).needed);
+    const headingText=warehouse?"Operación de almacén":prices?"Proveedores y precios":S.view==="orders"?"Pedidos y entregas":"Requisiciones de planta";
+    const toolbar=prices?"":'<div class="toolbar">'+btn("Todas · "+entries.length,"rq-filter",'data-key="all" aria-pressed="'+(filter==="all")+'"')+
+      lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
+    const head=heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",rqCanRequest()?btn("Solicitar material","rq-new","","primary"):"");
+    if(filter==="low" && warehouse)return head+toolbar+(low.map(i=>line(i.name+" · Disponible "+(i.balance-i.reserved)+" "+i.unit+" · "+needText(i))).join("")||line("Sin artículos bajo mínimo."));
+    const cards=entries.filter(({l})=>prices?!!l.quote:!active||active[2](l)).map(({r,l})=>{
+      const attr='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"',button=(name,action)=>btn(name,"rq-"+action,attr,"small");
+      const q=l.quote,buttons=[];
+      if(canManageRequest() && !l.issued && !l.received && !l.orderRef && l.stage!=="retirada")buttons.push(button("Editar cantidad","amend"),button("Retirar partida","withdraw"));
+      if(buyer && l.stage==="pendiente")buttons.push(button("Agregar cotización","offer"));
+      if(buyer && ["pendiente","autorizada"].includes(l.stage)){
+        buttons.push(button(q?"Revisar autorización":"Cotizar y autorizar","authorize"),button("Pedir aclaración","clarify"),button("Rechazar compra","reject"));
+      }
+      if(buyer && l.stage==="autorizada")buttons.push(button("Registrar pedido","order"));
+      if(buyer && q)buttons.push(button("PDF autorizado","pdf"));
+      if(rqCanRequest() && l.stage==="aclaración")buttons.push(button("Responder aclaración","resubmit"));
+      if(rqRole()==="almacen"){
+        if(["pedida","parcial"].includes(l.stage))buttons.push(button("Registrar recepción","receive"));
+        if(l.reserved>0)buttons.push(button(l.category==="Herramienta"?"Entregar en préstamo":"Surtir a planta","issue"));
+        if(l.issued>l.returned)buttons.push(button("Registrar devolución","return"));
+      }
+      return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+'</header><h3>'+esc(l.name)+'</h3>'+
+        line((r.data.replenishment?"Reposición · ":"")+r.data.area+" · Requerido "+fmt(r.data.needed))+
+        line("Solicitado "+l.requested+" "+l.unit+" · Reservado "+l.reserved+" · Faltante inicial "+l.shortage)+
+        line("Recibido "+l.received+" · Surtido "+l.issued+" · Devuelto "+l.returned)+
+        (q?line(q.supplier+" · "+q.packs+" presentaciones de "+q.pack+" · "+mxn(q.price)+" por presentación · Total "+mxn(q.total)):"")+
+        (l.orderRef?line(l.orderRef+" · Entrega "+fmt(l.promised)+" · Pendiente "+Number((q.ordered-l.received).toFixed(3))+" "+l.unit):"")+
+        (l.options?.length?'<details><summary>Comparar cotizaciones · '+l.options.length+'</summary>'+l.options.map((o,i)=>line(o.supplier+" · "+o.packs+" × "+o.pack+" "+l.unit+" · "+mxn(o.total)+" MXN")+(buyer&&l.stage==="pendiente"?btn("Usar esta cotización","rq-authorize",attr+' data-offer="'+i+'"'):"")).join("")+'</details>':"")+
+        '<details><summary>Detalle e historial</summary>'+line("Solicitó "+r.requester+" · "+purchaseStamp(r.created_at))+
+        (r.data.taskId?line("Hoja de ruta · "+(S.procurement.tasks.find(t=>t.id===r.data.taskId)?.title||r.data.taskId)):"")+
+        (l.history||[]).map(h=>line(purchaseStamp(h.at)+" · "+h.actor+" · "+rqActions[h.action]+(h.quantity!=null?" · "+h.quantity+" "+l.unit:"")+(h.note?" · "+h.note:""))).join("")+'</details><footer>'+buttons.join("")+'</footer></article>';
+    }).join("");
+    return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line("Sin partidas en esta bandeja."):"");
+  }
+  function procurementPDF(r){
+    const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"}),lines=r.data.lines.filter(l=>l.quote);
+    doc.setFontSize(18);doc.text("AUTECO | Autorización de compra",14,20);
+    doc.setFontSize(10);doc.text("RQ-"+r.folio+"   |   "+r.data.unit+"   |   "+r.data.area,14,30,{maxWidth:180});
+    doc.autoTable({startY:40,body:[["Solicitó",r.requester,purchaseStamp(r.created_at)],["Fecha requerida",fmt(r.data.needed),"MXN"]]});
+    doc.autoTable({startY:doc.lastAutoTable.finalY+5,head:[["Artículo / proveedor","Presentación","Costo","Importe autorizado"]],body:lines.map(l=>{
+      const q=l.quote;return [l.name+"\n"+q.supplier,q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
+    })});
+    doc.autoTable({head:[["Partida","Descuento","Flete","IVA","Autorizó / fecha"]],body:lines.map(l=>[l.name,mxn(l.quote.discount),mxn(l.quote.freight),mxn(l.quote.iva),l.quote.actor+"\n"+purchaseStamp(l.quote.at)])});
+    let y=doc.lastAutoTable.finalY+12;if(y>235){doc.addPage();y=25;}
+    doc.text("Total autorizado: "+mxn(lines.reduce((sum,l)=>sum+l.quote.total,0))+" MXN",14,y);
+    doc.text("___________________      ___________________      ___________________",14,y+20);
+    doc.text("Solicitante                         Compras                               Almacén",14,y+26);
+    doc.save("AUTECO_RQ-"+r.folio+".pdf");
+  }
+  async function procurementAction(action,b){
+    if(action==="filter"){S.rqFilter={view:S.view,key:b.dataset.key};render();return;}
+    const ctx=S.procurement||(S.procurement=await api("/procurement"));
+    const stockOptions=[["","Selecciona artículo"],...ctx.items.map(i=>[i.id,i.name+" · "+i.unit+" · disponibles "+Number((i.balance-i.reserved).toFixed(3))])];
+    const row=()=>'<section class="panel" data-rq-row>'+field("item","Artículo","",{items:stockOptions,required:true})+field("quantity","Cantidad","",{type:"number",min:0.001,required:true}).replace('step="0.01"','step="0.001"')+btn("Quitar partida","rq-drop")+'</section>';
+    if(action==="add"){document.querySelector("#rqRows").insertAdjacentHTML("beforeend",row());return;}
+    if(action==="drop"){if(document.querySelectorAll("[data-rq-row]").length>1)b.closest("[data-rq-row]").remove();return;}
+    if(action==="new"){
+      const key=crypto.randomUUID();
+      const pending=ctx.requests.flatMap(r=>r.data.lines.filter(l=>["pendiente","autorizada","pedida","parcial"].includes(l.stage)).map(l=>"RQ-"+r.folio+" · "+l.name+" · "+r.data.unit+" · "+rqStages[l.stage]+(l.promised?" · "+fmt(l.promised):"")));
+      plantForm("Nueva requisición",field("purpose","Destino del material","actividad",{items:[["actividad","Reservar para uso en planta"],["reposición","Reponer existencias de almacén"]]})+field("projectId","Unidad",S.projectId||"",{items:[["","Planta general"],...S.boot.projects.filter(p=>!["archivado","liberado"].includes(p.data.status)).map(p=>[p.id,p.data.unit])]})+
+        field("taskId","Hoja de ruta","",{items:[["","Sin hoja de ruta"],...ctx.tasks.map(t=>[t.id,(S.boot.projects.find(p=>p.id===t.project_id)?.data.unit||"")+" · "+t.title])]})+
+        field("area","Área de destino","",{required:true})+field("needed","Fecha requerida",today(),{type:"date",required:true})+
+        '<details><summary>Requisiciones y pedidos abiertos · '+pending.length+'</summary>'+pending.map(line).join("")+'</details><div class="field full" id="rqRows">'+row()+'</div>'+btn("Agregar partida","rq-add"),
+        fd=>api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines:fd.getAll("item").map((item,i)=>({item,quantity:fd.getAll("quantity")[i]}))}}),"Enviar requisición",true);
+      const form=document.querySelector("#editForm"), unit=form.elements.projectId,task=form.elements.taskId;
+      const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value).map(t=>[t.id,t.title])],"");};
+      unit.addEventListener("change",refreshTasks);refreshTasks();
+      return;
+    }
+    const r=ctx.requests.find(r=>r.id===b.dataset.rq),l=r?.data.lines.find(l=>l.id===b.dataset.line);
+    if(!l)return;
+    if(action==="pdf"){procurementPDF(await api("/procurement/"+r.id+"/pdf"));return;}
+    const num=(k,label,v)=>field(k,label,v,{type:"number",required:true,min:0}),str=(k,label,v="")=>field(k,label,v,{required:true});
+    const q=l.options?.[Number(b.dataset.offer)]||l.quote||{},stock=ctx.items.find(i=>i.id===l.item),pack=q.pack||Number(stock?.pack)||1;
+    let form,title;
+    if(action==="amend"||action==="withdraw"){
+      title=action==="amend"?"Corregir cantidad solicitada":"Retirar partida";
+      form=(action==="amend"?num("quantity","Cantidad solicitada",l.requested):"")+str("note","Motivo");
+    }else if(action==="authorize" || action==="offer"){
+      const prior=ctx.requests.flatMap(r=>r.data.lines).filter(p=>p.item===l.item && p.quote?.pack===pack).sort((a,b)=>b.quote.at.localeCompare(a.quote.at))[0];
+      title=action==="offer"?"Guardar cotización":"Autorizar compra";form=line("Faltan "+l.shortage+" "+l.unit)+(prior?line("Última autorización por presentación: "+mxn(prior.quote.price)+" · "+prior.quote.supplier):"")+
+        str("supplier","Proveedor",q.supplier)+num("pack","Unidades por presentación",pack)+num("packs","Presentaciones a comprar",q.packs||Math.ceil(l.shortage/pack))+num("price","Precio por presentación · MXN",q.price??"")+
+        num("discount","Descuento · MXN",q.discount||0)+num("freight","Flete · MXN",q.freight||0)+num("tax","IVA (%)",q.tax??0)+field("note","Motivo si cambia la cantidad",q.note||"")+'<strong class="field full" id="rqTotal"></strong>';
+    }else if(action==="order"){title="Registrar pedido";form=str("orderRef","Folio del proveedor")+field("promised","Fecha prometida","",{type:"date",required:true});}
+    else if(action==="receive"){title="Recibir pedido";form=num("quantity","Cantidad aceptada",0)+num("damaged","Cantidad dañada",0)+str("ref","Remisión o referencia");}
+    else if(action==="issue"){title=l.category==="Herramienta"?"Entregar herramienta":"Surtir material";form=num("quantity","Cantidad a entregar",l.reserved)+str("holder","Técnico responsable")+(l.category==="Herramienta"?str("condition","Estado al entregar"):"");}
+    else if(action==="return"){title="Registrar devolución";form=num("quantity","Cantidad devuelta","")+field("holder","Responsable","",{required:true,items:Object.entries(l.holders||{}).filter(([,n])=>n>0).map(([key,n])=>[key.slice(8),key.slice(8)+" · "+n])})+str("condition","Estado o motivo");}
+    else{title={clarify:"Pedir aclaración",reject:"Rechazar compra",resubmit:"Responder aclaración"}[action];form=str("note","Motivo o aclaración");}
+    plantForm(title,line("RQ-"+r.folio+" · "+l.name)+form,fd=>api("/procurement/"+r.id+"/action",{method:"POST",body:{...Object.fromEntries(fd),action,version:r.version,line:l.id}}),title,true);
+    if(action==="authorize"||action==="offer"){
+      const el=document.querySelector("#editForm");
+      const update=()=>{const v=k=>Number(el.elements[k].value),base=v("price")*v("packs")-v("discount")+v("freight");document.querySelector("#rqTotal").textContent="Total a autorizar · "+mxn(base*(1+v("tax")/100))+" MXN";};
+      el.addEventListener("input",update);update();
+    }
   }
   function buyingView(){
     const rows=records("material");
@@ -1029,15 +1168,16 @@
     const selected=S.buyFilter||"pending";
     const visible=rows.filter(r=>bucket(r)===selected);
     return heading("Compras",esc([data().unit,data().title].filter(Boolean).join(" · ")),
-      openUnit() && S.boot.user.role!=="supervisor"?btn("+ Solicitud","buy-new","","primary"):"")+
+      "")+
       '<div class="toolbar">'+filters.map(([key,label])=>btn(label+" · "+rows.filter(r=>bucket(r)===key).length,"buy-filter",'data-key="'+key+'" aria-pressed="'+(key===selected)+'"',key===selected?"primary":"")).join("")+'</div>'+
       '<div class="ticket-grid">'+visible.map(r=>{
         const d=r.data,attr='data-id="'+esc(r.id)+'"';
         return '<article class="work-ticket"><header><small>MAT-'+esc(r.folio)+' · '+esc(labels[d.category]||d.category)+'</small>'+status(d.status)+'</header><h3>'+esc(d.title)+'</h3>'+
           line(d.quantity+" "+d.unit+" · "+(d.needed?"Se requiere "+fmt(d.needed):"Sin fecha requerida"))+
-          line(find(d.taskId)?.data.title||"General de la unidad")+line(d.notes||"")+
+          line(find(d.taskId)?.data.title||"General de la unidad")+line(d.notes||"")+line(quoteText(d))+
+          (S.boot.user.role==="compras" && openUnit() && ["solicitado","autorizado"].includes(d.status)?btn("Capturar cotización","buyer-quote",attr):"")+
           '<footer>'+(selected==="signed"?line("Autorizó "+r.approved_name+" · "+purchaseStamp(r.approved_at))+btn("Exportar PDF","purchase-pdf",attr):
-          selected==="pending" && canSignPurchase() && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+requestControls(r)+'</footer></article>';
+          selected==="pending" && S.boot.user.role==="compras" && openUnit()?btn("Revisar y autorizar","purchase-approve",attr,"primary"):"")+requestControls(r)+'</footer></article>';
       }).join("")+'</div>'+(!visible.length?line("Sin solicitudes en esta bandeja."):"");
   }
   function material() {
@@ -1047,19 +1187,19 @@
         "Materiales, herramientas y equipos",
         "Solicitudes vinculadas con el trabajo. Recepción y entrega por cantidades.",
         btn("Resumen PDF", "pdf") +
-          btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
+          (rqCanRequest()?btn("Solicitar material","rq-new","","primary"):""),
       ) +
       (list.length
         ? `<div class="ticket-grid">${list
             .map((r) => {
               const d = r.data;
-              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase() && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${canSignPurchase()?requestControls(r):btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
+              return `<article class="work-ticket"><header><small>MAT-${esc(r.folio)} · ${esc(d.category)}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><p>${esc(find(d.taskId)?.data.title || "Material general de la unidad")}</p><strong>${d.delivered} / ${d.quantity} ${esc(d.unit)} entregados</strong><div class="progress"><i style="width:${(100 * d.delivered) / d.quantity}%"></i></div><div class="ticket-meta"><span>Recibidos: ${d.received}</span><span>${fmt(d.needed)}</span></div>${d.critical ? '<span class="pill urgente">Crítico para el trabajo</span>' : ""}<div class="purchase-signoff">${r.supervisor_signed && r.approved_at ? "Aprobó " + esc(r.approved_name) + " · " + esc(purchaseStamp(r.approved_at)) : d.status === "cancelado" ? "Solicitud cancelada" : "Aprobación para Compras pendiente"}</div><footer>${r.supervisor_signed && d.status!=="cancelado" ? btn("PDF para Compras", "purchase-pdf", 'data-id="' + r.id + '"', "small") : ""}${canManageRequest() && !r.supervisor_signed && d.status !== "cancelado" && !["liberado", "archivado"].includes(data().status) ? btn("Aprobar", "purchase-approve", 'data-id="' + r.id + '"', "small") : ""}${canManageRequest()?requestControls(r):btn("Actualizar entrega", "edit", 'data-id="' + r.id + '"', "small")}</footer></article>`;
             })
             .join("")}</div>`
         : noData(
             "Anticipa lo que necesita producción",
             "Registra materiales y equipos antes de iniciar cada actividad.",
-            btn("+ Solicitud", "new", 'data-kind="material"', "primary"),
+            (rqCanRequest()?btn("Solicitar material","rq-new","","primary"):""),
           ))
     );
   }
@@ -2790,8 +2930,9 @@
     ["Cinta doble cara","rollo"],["Disco de corte","pieza"],["Lija grano 120","hoja"]
   ];
   function restock(item){
-    const gap=Math.max(0,Math.round((Number(item.target)-Number(item.balance))*1000)/1000);
-    const needed=gap>0 && Number(item.balance)<=Number(item.minimum);
+    const available=Number(item.balance)-Number(item.reserved||0);
+    const gap=Math.max(0,Math.round((Number(item.target)-available)*1000)/1000);
+    const needed=gap>0 && available<=Number(item.minimum);
     const packs=needed?Math.ceil(Math.round(gap*1000)/Math.round(Number(item.pack)*1000)):0;
     return {needed,gap,packs};
   }
@@ -2835,7 +2976,7 @@
       if(reset) rate.value=rows.length?(rows.reduce((sum,r)=>sum+Number(r.used),0)/rows.length).toFixed(3):"";
       const buses=Number(units.value),perBus=Number(rate.value);
       const format=n=>n.toLocaleString("es-MX",{maximumFractionDigits:3});
-      const required=buses*perBus,gap=Math.max(0,required-Number(i.balance));
+      const required=buses*perBus,gap=Math.max(0,required-(i.balance-(i.reserved||0)));
       $("#supplyEstimate").innerHTML=line("Unidad de medida: "+i.unit+" · Existencia: "+format(Number(i.balance)))+
         line(rows.length?"Referencia histórica: "+rows.length+" autobús(es) con consumo registrado.":"Captura el consumo previsto de la hoja de ruta.")+
         (Number.isSafeInteger(buses)&&buses>0&&Number.isFinite(required)&&perBus>0?
@@ -2846,7 +2987,7 @@
   }
   function warehouseView() {
     const {items=[],moves=[]}=S.warehouse || {};
-    const writable=S.boot.user.role==="admin" || S.boot.floorSupervisor;
+    const writable=["admin","almacen"].includes(S.boot.user.role) || S.boot.floorSupervisor;
     const totals=new Map();
     for(const row of S.warehouse?.usage || []) {
       if(!totals.has(row.id)) totals.set(row.id,{name:row.name,unit:row.unit,rows:[],sum:0});
@@ -2865,11 +3006,11 @@
     const templates=writable?'<details class="panel" '+(!items.length?"open":"")+'><summary>Alta rápida de insumos frecuentes</summary><div class="actions">'+stockTemplates.map(([name],n)=>btn(esc(name),"stock-template",'data-index="'+n+'"',"small")).join("")+'</div></details>':"";
     const toolbar='<div class="toolbar"><input type="search" id="stockSearch" placeholder="Buscar por artículo o medida" aria-label="Buscar artículo" value="'+esc(S.stockSearch||"")+'">'+[["all","Todos"],["low","Por surtir"],["unset","Sin meta"]].map(([key,label])=>
       btn(label,"stock-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
-    const groups=["Insumo","Herramienta"].map(category=>{
+    const groups=["Insumo","Herramienta","Refacción"].map(category=>{
       const rows=items.filter(i=>i.category===category && (filter==="all" || (filter==="low"?restock(i).needed:!Number(i.target))));
       return '<section class="panel"><h2>'+category+'s · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
         '<article class="card" data-stock-name="'+esc(foldText(i.name))+'" '+(!foldText(i.name).includes(foldText(S.stockSearch))?'hidden':'')+'><h3>'+esc(i.name)+'</h3><h2>'+esc(Number(i.balance))+' <small>'+esc(i.unit)+'</small></h2>'+
-        line(Number(i.target)?"Mínimo "+Number(i.minimum)+" · Meta "+Number(i.target):"Reposición sin configurar")+
+        line((i.location?i.location+" · ":"")+"Disponible "+Number((i.balance-(i.reserved||0)).toFixed(3))+" · Reservado "+Number(i.reserved||0))+line(Number(i.target)?"Mínimo "+Number(i.minimum)+" · Meta "+Number(i.target):"Reposición sin configurar")+
         (writable?btn("Reposición","stock-config",'data-id="'+esc(i.id)+'"',"small")+btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Renombrar","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
       ).join("")+'</div>'+(!rows.length?line("Sin artículos registrados."):"")+'</section>';
     }).join("");
@@ -2878,14 +3019,14 @@
   }
   function stockForm(action,id,template=[]) {
     if(action==="stock-new")return plantForm("Alta de artículo",field("name","Artículo, medida y especificación",template[0] || "",{required:true})+
-      field("category","Tipo","Insumo",{items:["Insumo","Herramienta"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings(),
+      field("location","Ubicación física","")+field("category","Tipo","Insumo",{items:["Insumo","Herramienta","Refacción"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings(),
       fd=>api("/warehouse/items",{method:"POST",body:Object.fromEntries(fd)}),"Crear artículo",true);
     const item=S.warehouse.items.find(i=>i.id===id);
     if(!item)return;
     if(action==="stock-config")return plantForm("Reposición · "+esc(item.name),line("Todas las cantidades se expresan en "+item.unit+".")+stockSettings(item),
       fd=>api("/warehouse/items",{method:"POST",body:{id:item.id,category:item.category,name:item.name,unit:item.unit,configure:true,...Object.fromEntries(fd)}}),"Guardar reposición",true);
-    if(action==="stock-rename")return plantForm("Renombrar artículo",field("name","Nombre",item.name,{required:true}),
-      fd=>api("/warehouse/items",{method:"POST",body:{id:item.id,name:fd.get("name"),category:item.category,unit:item.unit}}),"Guardar nombre",true);
+    if(action==="stock-rename")return plantForm("Renombrar artículo",field("name","Nombre",item.name,{required:true})+field("location","Ubicación física",item.location||""),
+      fd=>api("/warehouse/items",{method:"POST",body:{id:item.id,name:fd.get("name"),location:fd.get("location"),category:item.category,unit:item.unit}}),"Guardar nombre",true);
     const key=crypto.randomUUID(),type=action==="stock-in"?"entrada":"salida";
     plantForm(type==="entrada"?"Entrada al almacén":"Salida del almacén",line(item.name+" · Disponible: "+item.balance+" "+item.unit)+
       field("quantity","Cantidad ("+esc(item.unit)+")","",{type:"number",required:true,min:0})+
@@ -2894,6 +3035,13 @@
       fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),area:fd.get("area"),note:fd.get("note")}}),"Registrar movimiento",true);
   }
   function view() {
+    if(S.procurement && ["buying","warehouse","orders","prices"].includes(S.view)){
+      const main=procurementView();
+      if(S.view==="warehouse")return main+warehouseView();
+      if(S.view==="buying" && records("material").length)return main+'<details class="panel"><summary>Solicitudes individuales anteriores</summary>'+buyingView()+'</details>';
+      return main;
+    }
+    if(["prices","orders"].includes(S.view) && allowedView(S.view)) return buyerDesk();
     if(S.view==="buying" && allowedView("buying")) return S.bundle ? buyingView() : heading("Compras","Selecciona o crea una unidad para registrar solicitudes.");
     if(S.view==="warehouse") return warehouseView();
     if (!allowedView(S.view)) S.view = "floor";
@@ -3426,7 +3574,7 @@
           log: "Bitácora",
           document: "Documento",
         }[kind],
-      formWrap(fields, extra, !!r && kind==="material" && canSignPurchase()),
+      formWrap(fields+(kind==="task"?routeSupplies(r):""), extra, !!r && kind==="material" && canManageRequest()),
       async (fd) => {
         const payload = {};
         for (const [k, v] of fd.entries())
@@ -3458,9 +3606,9 @@
           }
         }
         await api(
-          r && kind==="material" && canSignPurchase() ? "/purchases/"+r.id+"/edit" : r ? "/records/" + r.id : "/projects/" + S.projectId + "/records",
+          r && kind==="material" && canManageRequest() ? "/purchases/"+r.id+"/edit" : r ? "/records/" + r.id : "/projects/" + S.projectId + "/records",
           {
-            method: r && !(kind==="material" && canSignPurchase()) ? "PATCH" : "POST",
+            method: r && !(kind==="material" && canManageRequest()) ? "PATCH" : "POST",
             body: r
               ? { version: r.version, data: payload }
               : { kind, data: payload },
@@ -3901,12 +4049,24 @@
           fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
         return;
       }
+      if(a.startsWith("rq-")){await procurementAction(a.slice(3),b);return;}
       if(a==="buy-edit" || a==="buy-remove"){
         const r=find(b.dataset.id);
-        if(!canSignPurchase() || r?.kind!=="material")return;
-        if(a==="buy-edit") editRecord("material",r);
+        if(!canManageRequest() || r?.kind!=="material")return;
+        if(a.startsWith("rq-")){await procurementAction(a.slice(3),b);return;}
+      if(a==="buy-edit") editRecord("material",r);
         else plantForm("Eliminar solicitud",line("MAT-"+r.folio+" · "+r.data.title)+line("Se retirará de Materiales y Compras y quedará constancia en el historial."),
           ()=>api("/purchases/"+r.id+"/remove",{method:"POST",body:{version:r.version}}),"Confirmar eliminación",true);
+        return;
+      }
+      if(a==="buyer-order" || a==="buyer-quote"){
+        const r=find(b.dataset.id);
+        if(!r || S.boot.user.role!=="compras") return;
+        const order=a==="buyer-order";
+        plantForm(order?"Registrar pedido":"Cotizar solicitud",line(r.data.title+" · "+r.data.quantity+" "+r.data.unit)+
+          (order?field("orderRef","Folio del proveedor",r.data.orderRef||"",{required:true})+field("promised","Entrega prometida",r.data.promised||"",{type:"date",required:true}):
+            field("supplier","Proveedor",r.data.supplier||"",{required:true})+field("unitPrice","Precio unitario en MXN",r.data.unitPrice??"",{type:"number",min:0,required:true})),
+          fd=>api("/purchases/"+r.id+(order?"/order":"/quote"),{method:"POST",body:{...Object.fromEntries(fd),version:r.version}}),order?"Guardar pedido":"Guardar cotización");
         return;
       }
       if(a==="buy-new"){requestForPurchasing();return;}
@@ -3985,7 +4145,7 @@
         S.stationFilter = "";
         S.stage = "";
         S.status = "";
-        if (["inspection","warehouse"].includes(S.view)) await load();
+        if (["inspection","warehouse","buying","orders","prices"].includes(S.view)) await load();
         else render();
         window.scrollTo(0, 0);
       } else if (a === "menu") $("#sidebar").classList.toggle("open");

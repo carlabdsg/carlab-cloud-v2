@@ -81,6 +81,9 @@ const FIELDS = {
     "critical",
     "kit",
     "promised",
+    "supplier",
+    "unitPrice",
+    "orderRef",
     "notes",
   ],
   person: ["title", "area", "capacity", "status", "notes"],
@@ -119,7 +122,7 @@ function company(s) {
     .toLowerCase();
 }
 function engineeringBoundary(user, route) {
-  if (!["ingenieria", "produccion", "tecnico", "directivo"].includes(user.role)) return null;
+  if (!["ingenieria", "produccion", "tecnico", "directivo", "compras", "almacen"].includes(user.role)) return null;
   if (company(user.empresa) !== "auteco")
     return "La cuenta requiere la empresa auteco.";
   if (
@@ -132,7 +135,7 @@ function engineeringBoundary(user, route) {
 function canAccess(user) {
   return (
     user.role === "admin" ||
-    (["ingenieria", "produccion", "tecnico", "directivo"].includes(user.role) &&
+    (["ingenieria", "produccion", "tecnico", "directivo", "compras", "almacen"].includes(user.role) &&
       company(user.empresa) === "auteco")
   );
 }
@@ -240,6 +243,9 @@ function clean(kind, raw, old = {}) {
           "El orden debe ser un número entero.",
         );
       }
+    } else if (key === "unitPrice") {
+      assert(/^\d{1,9}(\.\d{1,2})?$/.test(String(out[key])), "Precio unitario inválido.");
+      out[key]=Number(out[key]);
     } else if (key === "station") out[key] = text(out[key], 120);
     else if (["dependencies", "evidence", "files"].includes(key))
       out[key] = ids(out[key]);
@@ -384,6 +390,7 @@ function metrics(
     ).length,
   };
 }
+const procurement=require("./procurement");
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT NULL DEFAULT 'auteco' CHECK(company='auteco'), data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
@@ -441,7 +448,7 @@ function register(app, { pool, authRequired }) {
   let readyPromise;
   function ready() {
     if (!readyPromise)
-      readyPromise = pool.query(SCHEMA + plant.schema).catch((e) => {
+      readyPromise = pool.query(SCHEMA + plant.schema + procurement.schema).catch((e) => {
         readyPromise = null;
         throw e;
       });
@@ -457,6 +464,16 @@ function register(app, { pool, authRequired }) {
     ["produccion", "ingenieria"].includes(user.role) &&
     company(user.empresa) === "auteco";
   router.use(authRequired, (req, res, next) => {
+    if (["almacen","compras"].includes(req.user.role)) {
+      const buyer=req.user.role==="compras";
+      if (/^\/procurement(?:\/|$)/.test(req.path)) return canAccess(req.user)?next():res.sendStatus(403);
+      const read=req.method==="GET" && (req.path==="/bootstrap" ||
+        (buyer ? /^\/(?:buying-units|purchases)\/[^/]+$/.test(req.path) : req.path==="/warehouse"));
+      const write=req.method==="POST" && (buyer
+        ? /^\/purchases\/[^/]+\/(quote|order|approve)$/.test(req.path)
+        : ["/warehouse/items","/warehouse/moves"].includes(req.path));
+      return canAccess(req.user) && (read || write) ? next() : res.status(403).json({error:"Acción fuera de tu módulo."});
+    }
     if (req.user.role === "directivo") {
       const permitted = /^\/(bootstrap|warehouse(?:\/news)?|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
       return canAccess(req.user) && req.method === "GET" && permitted
@@ -471,7 +488,7 @@ function register(app, { pool, authRequired }) {
       req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
-      (companySupervisor(req.user) && (supervisorRead || decide || (req.method === "GET" && ["/warehouse","/warehouse/news"].includes(req.path)) || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
+      (companySupervisor(req.user) && (/^\/procurement(?:\/|$)/.test(req.path) || supervisorRead || decide || (req.method === "GET" && ["/warehouse","/warehouse/news"].includes(req.path)) || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
     )
       return next();
     return res.status(403).json({ error: "Acceso reservado a AUTECO." });
@@ -917,7 +934,7 @@ function register(app, { pool, authRequired }) {
     }),
   );
   router.get("/warehouse/news",wrap(async(req,res)=>{
-    const shortages=await pool.query("SELECT id,name,unit,balance,minimum,target,pack FROM auteco_stock_items WHERE target>balance AND balance<=minimum ORDER BY balance NULLS FIRST,name");
+    const shortages=await pool.query("SELECT id,name,unit,balance,reserved,minimum,target,pack FROM auteco_stock_items WHERE target>balance-reserved AND balance-reserved<=minimum ORDER BY balance NULLS FIRST,name");
     const changes=await pool.query("SELECT m.id,m.created_at,i.name,i.unit,m.delta,m.actor FROM auteco_stock_moves m JOIN auteco_stock_items i ON i.id=m.item ORDER BY m.created_at DESC,m.id DESC LIMIT 12");
     const events=await pool.query(`SELECT a.id,a.action,a.created_at,p.data->>'unit' AS unit,
       COALESCE(a.after_data->>'title',r.data->>'title','') AS title
@@ -937,9 +954,9 @@ function register(app, { pool, authRequired }) {
     res.json({items:items.rows,moves:moves.rows,usage:usage.rows});
   }));
   router.post("/warehouse/items",wrap(async (req,res) => {
-    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
+    assert(["admin","almacen"].includes(req.user.role) || req.floorSupervisor,"Se requiere acceso de Almacén, Admin o Supervisor.",403);
     const {category}=req.body, name=text(req.body.name,120), unit=text(req.body.unit,25);
-    assert(name && unit && ["Insumo","Herramienta"].includes(category),"Revisa el nombre, tipo y unidad.");
+    assert(name && unit && ["Insumo","Herramienta","Refacción"].includes(category),"Revisa el nombre, tipo y unidad.");
     const replenishment=["minimum","target","pack"].map((key,index)=>{
       const value=req.body[key] ?? (index===2?1:0);
       assert(/^\d{1,9}(\.\d{1,3})?$/.test(String(value)),"Revisa las cantidades de reposición.");
@@ -954,7 +971,7 @@ function register(app, { pool, authRequired }) {
     }
     if (req.body.id) {
       try {
-        const saved=await pool.query("UPDATE auteco_stock_items SET name=$2 WHERE id=$1 RETURNING id",[req.body.id,name]);
+        const saved=await pool.query("UPDATE auteco_stock_items SET name=$2,location=COALESCE($3,location) WHERE id=$1 RETURNING id",[req.body.id,name,req.body.location==null?null:text(req.body.location,120)]);
         assert(saved.rowCount,"Artículo no encontrado.",404);
         return res.json(saved.rows[0]);
       } catch(e) {
@@ -967,13 +984,14 @@ function register(app, { pool, authRequired }) {
     const saved=await transaction(async db=>{
       const item=await db.query("INSERT INTO auteco_stock_items(id,name,category,unit,minimum,target,pack,balance) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,category,unit,minimum,target,pack,opening]);
       assert(item.rowCount,"Ese artículo ya existe.",409);
+      await db.query("UPDATE auteco_stock_items SET location=$2 WHERE id=$1",[item.rows[0].id,text(req.body.location||"",120)]);
       if(Number(opening)>0) await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor) VALUES($1,$2,$3,'Conteo inicial',$4)",[randomUUID(),item.rows[0].id,opening,req.user.nombre]);
       return item.rows[0];
     });
     res.status(201).json(saved);
   }));
   router.post("/warehouse/moves",wrap(async (req,res) => {
-    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin y Supervisor pueden modificar el almacén.",403);
+    assert(["admin","almacen"].includes(req.user.role) || req.floorSupervisor,"Se requiere acceso de Almacén, Admin o Supervisor.",403);
     const {id,item,type,quantity}=req.body, note=text(req.body.note,300);
     assert(typeof id==="string" && /^[a-f0-9-]{36}$/i.test(id) && typeof item==="string" && note && ["entrada","salida"].includes(type) && /^\d{1,9}(\.\d{1,3})?$/.test(String(quantity)) && Number(quantity)>0,"Revisa cantidad y referencia.");
     const delta=Number(quantity)*(type==="entrada"?1:-1);
@@ -1002,7 +1020,7 @@ function register(app, { pool, authRequired }) {
         assert(prior.rowCount,"Referencia de movimiento utilizada.",409);
         return;
       }
-      const changed=await db.query("UPDATE auteco_stock_items SET balance=balance+$2 WHERE id=$1 AND balance+$2>=0 RETURNING balance",[item,delta]);
+      const changed=await db.query("UPDATE auteco_stock_items SET balance=balance+$2 WHERE id=$1 AND balance+$2>=reserved RETURNING balance",[item,delta]);
       assert(changed.rowCount,"Existencia insuficiente.",409);
     });
     res.json({id});
@@ -1032,6 +1050,10 @@ function register(app, { pool, authRequired }) {
   router.get(
     "/bootstrap",
     wrap(async (req, res) => {
+      if (["compras","almacen"].includes(req.user.role)) {
+        const projects=(await pool.query("SELECT id,data FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC")).rows.map(({id,data})=>({id,data:{unit:data.unit,title:data.title,status:data.status}}));
+        return res.json({user:{id:req.user.id,role:req.user.role,nombre:req.user.nombre},projects,stages:STAGES});
+      }
       if (restricted(req)) {
         const projects = (
           await pool.query(
@@ -1189,6 +1211,14 @@ function register(app, { pool, authRequired }) {
     wrap(async (req, res) => {
       const project = await getProject(pool, req.params.id);
       const records = await getRecords(pool, project.id);
+      const supplyRows=(await pool.query("SELECT folio,data FROM auteco_requisitions WHERE project_id=$1 AND data->>'taskId' IS NOT NULL ORDER BY folio",[project.id])).rows;
+      const tasksById=new Map(records.filter(r=>r.kind==="task").map(r=>[r.id,r]));
+      for(const row of supplyRows){
+        const task=tasksById.get(row.data.taskId);
+        if(!task)continue;
+        task.supplies=task.supplies||[];
+        for(const l of row.data.lines)task.supplies.push({folio:row.folio,name:l.name,unit:l.unit,requested:l.requested,reserved:l.reserved,received:l.received,issued:l.issued,returned:l.returned,stage:l.stage,category:l.category});
+      }
       const sequence = stationSequence(
         project,
         records.filter((r) => r.kind === "task"),
@@ -1370,6 +1400,8 @@ function register(app, { pool, authRequired }) {
       if (!isNew)
         assert(current && !current.retired_at, "Registro no encontrado.", 404);
       if (req.route.path === "/purchases/:id/edit") assert(current?.kind==="material","Solicitud no encontrada.",404);
+      if (["/purchases/:id/quote","/purchases/:id/order"].includes(req.route.path))
+        assert(current?.kind==="material","Solicitud no encontrada.",404);
       if (restricted(req))
         assert(mine(current, req), "Actividad no asignada a tu cuenta.", 403);
       const p = await getProject(
@@ -1391,6 +1423,10 @@ function register(app, { pool, authRequired }) {
           "Otro usuario modificó el registro. Actualiza antes de guardar.",
           409,
         );
+      if (req.route.path==="/purchases/:id/order")
+        assert(old.supervisor_signed && old.data.status==="autorizado","Se requiere una solicitud autorizada sin pedido previo.",409);
+      if (req.route.path==="/purchases/:id/quote")
+        assert(["solicitado","autorizado"].includes(old.data.status),"Esta solicitud ya no admite cotización.",409);
       const kind = old?.kind || req.body.kind,
         id = old?.id || randomUUID();
       assert(
@@ -1425,6 +1461,7 @@ function register(app, { pool, authRequired }) {
         d.blockOwner = "Producción";
       let invalidateApproval = false;
       if (kind === "material") {
+        if(isNew)assert(req.user.role==="admin" || req.floorSupervisor,"Usa una requisición de Almacén, Admin o Supervisor.",403);
         if (d.status === "autorizado" && old?.data.status !== "autorizado")
           throw error(400, "Guarda la solicitud y usa Aprobar para Compras.");
         const signedFields = [
@@ -1435,7 +1472,7 @@ function register(app, { pool, authRequired }) {
           "unit",
           "needed",
           "notes",
-          "critical",
+          "critical","supplier","unitPrice",
         ];
         invalidateApproval =
           !!old?.approved_at &&
@@ -1443,7 +1480,7 @@ function register(app, { pool, authRequired }) {
             signedFields.some((k) => (d[k] ?? "") !== (old.data[k] ?? "")));
         const advancing = ["en_adquisicion","parcial","entregado"].includes(d.status) && d.status!==old?.data.status;
         if (advancing || d.received>(old?.data.received||0) || d.delivered>(old?.data.delivered||0))
-          assert(old?.supervisor_signed && !invalidateApproval,"Admin o Supervisión debe autorizar la solicitud antes de comprar o recibir.",409);
+          assert(old?.supervisor_signed && !invalidateApproval,"Compras debe autorizar la solicitud antes de comprar o recibir.",409);
         if (invalidateApproval && d.status!=="cancelado")
           d.status = "solicitado";
       }
@@ -1535,8 +1572,37 @@ function register(app, { pool, authRequired }) {
       return saved;
     });
   }
+  router.get("/buying-units/:id",wrap(async(req,res)=>{
+    assert(req.user.role==="compras","Acceso reservado a Compras.",403);
+    const project=await getProject(pool,req.params.id);
+    const {unit,title,status}=project.data;
+    const rows=await getRecords(pool,project.id);
+    const records=rows.filter(r=>r.kind==="material" || r.kind==="task").map(r=>r.kind==="material"?r:
+      {id:r.id,kind:r.kind,data:{title:r.data.title,status:r.data.status}});
+    res.json({project:{id:project.id,data:{unit,title,status}},records});
+  }));
+  router.post("/buying-units/:id/request",wrap(async(req,res)=>{
+    assert(req.user.role==="compras","Acceso reservado a Compras.",403);
+    const {title,category,quantity,unit,needed,taskId,notes}=req.body.data || {};
+    req.body={kind:"material",data:{title,category,quantity,unit,needed,taskId:taskId||"",notes:notes||""}};
+    res.status(201).json(await saveRecord(req,true));
+  }));
+  router.post("/purchases/:id/quote",wrap(async(req,res)=>{
+    assert(req.user.role==="compras","Acceso reservado a Compras.",403);
+    const supplier=text(req.body.supplier,160);
+    assert(supplier,"Indica el proveedor.");
+    req.body={version:req.body.version,data:{supplier,unitPrice:req.body.unitPrice}};
+    res.json(await saveRecord(req,false));
+  }));
+  router.post("/purchases/:id/order",wrap(async(req,res)=>{
+    assert(req.user.role==="compras","Acceso reservado a Compras.",403);
+    const orderRef=text(req.body.orderRef,120), promised=date(req.body.promised);
+    assert(orderRef && promised,"Indica el folio y la fecha prometida.");
+    req.body={version:req.body.version,data:{status:"en_adquisicion",orderRef,promised}};
+    res.json(await saveRecord(req,false));
+  }));
   // The paper copy is built from persisted data, including historical creator names.
-  const canAuthorizePurchase = req => req.user.role === "admin" || !!req.floorSupervisor;
+  const canManageRequest = req => req.user.role === "admin" || !!req.floorSupervisor;
   router.get(
     "/purchases/:id",
     wrap(async (req, res) => {
@@ -1552,17 +1618,17 @@ function register(app, { pool, authRequired }) {
         [req.params.id, restricted(req), req.user.id],
       );
       assert(result.rows[0], "Solicitud no disponible.", 404);
-      if(req.query.export==="1") assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden exportar para Compras.",403);
-      if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Admin o Supervisión debe autorizar antes de exportar.",409);
+      if(req.query.export==="1") assert(req.user.role==="compras","Solo Compras puede emitir el PDF oficial.",403);
+      if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Compras debe autorizar antes de exportar.",409);
       res.json(result.rows[0]);
     }),
   );
   router.post("/purchases/:id/edit",wrap(async(req,res)=>{
-    assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden editar la solicitud.",403);
+    assert(canManageRequest(req),"Solo Admin o Supervisión pueden editar la solicitud.",403);
     res.json(await saveRecord(req,false));
   }));
   router.post("/purchases/:id/remove",wrap(async(req,res)=>{
-    assert(canAuthorizePurchase(req),"Solo Admin o Supervisión pueden eliminar la solicitud.",403);
+    assert(canManageRequest(req),"Solo Admin o Supervisión pueden eliminar la solicitud.",403);
     res.json(await transaction(async db=>{
       const entry=await db.query("SELECT project_id FROM auteco_records WHERE id=$1 AND kind='material'",[req.params.id]);
       assert(entry.rowCount,"Solicitud no encontrada.",404);
@@ -1580,8 +1646,8 @@ function register(app, { pool, authRequired }) {
     "/purchases/:id/approve",
     wrap(async (req, res) => {
       assert(
-        canAuthorizePurchase(req),
-        "Solo Admin o Supervisión de AUTECO pueden autorizar.",
+        req.user.role==="compras",
+        "Solo Compras puede autorizar.",
         403,
       );
       res.json(
@@ -2068,6 +2134,7 @@ function register(app, { pool, authRequired }) {
     }),
   );
 
+  procurement.register(router,{pool,wrap,assert,text,date,transaction,getProject});
   plant.registerPlant(router, {
     pool,
     wrap,

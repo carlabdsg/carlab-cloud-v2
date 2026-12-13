@@ -1,0 +1,150 @@
+const {randomUUID}=require("crypto");
+const schema=`
+ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS reserved NUMERIC NOT NULL DEFAULT 0 CHECK(reserved>=0 AND reserved<=balance);
+ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS auteco_requisitions(
+ id TEXT PRIMARY KEY, folio BIGSERIAL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
+ project_id TEXT REFERENCES auteco_projects, created_by TEXT NOT NULL, requester TEXT NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(), data JSONB NOT NULL
+);
+`;
+function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
+  const requester=req=>["admin","almacen"].includes(req.user.role)||req.floorSupervisor;
+  const buyer=req=>req.user.role==="compras";
+  const store=req=>req.user.role==="almacen";
+  const required=(s,max)=>{const value=text(s||"",max);assert(value,"Completa los datos obligatorios.");return value;};
+  function decimal(value,places,positive=false){
+    assert(new RegExp("^\\d{1,8}(\\.\\d{1,"+places+"})?$").test(String(value)),"Cantidad o importe inválido.");
+    const n=Number(value);assert(!positive || n>0,"La cantidad debe ser mayor que cero.");return n;
+  }
+  const qty=n=>Math.round(n*1000)/1000;
+  const money=n=>Math.round((n+Number.EPSILON)*100)/100;
+  const snapshot=async db=>(await db.query("SELECT * FROM auteco_requisitions ORDER BY folio DESC")).rows;
+  router.get("/procurement",wrap(async(req,res)=>{
+    assert(requester(req)||buyer(req),"Acceso reservado.",403);
+    const items=(await pool.query("SELECT id,name,category,unit,balance,reserved,pack,location FROM auteco_stock_items ORDER BY name")).rows;
+    const tasks=(await pool.query("SELECT r.id,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
+    res.json({items,tasks,requests:await snapshot(pool)});
+  }));
+  router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
+    assert(buyer(req),"Solo Compras puede emitir el PDF autorizado.",403);
+    const row=(await pool.query("SELECT * FROM auteco_requisitions WHERE id=$1",[req.params.id])).rows[0];
+    assert(row && row.data.lines.some(l=>l.quote),"Sin partidas autorizadas.",409);
+    res.json(row);
+  }));
+  router.post("/procurement",wrap(async(req,res)=>{
+    assert(requester(req),"Solo Almacén, Admin y Supervisor pueden solicitar.",403);
+    const b=req.body, id=required(b.id,64), area=required(b.area,120), needed=date(b.needed);
+    assert(needed && Array.isArray(b.lines) && b.lines.length && b.lines.length<=60,"Indica fecha y de 1 a 60 partidas.");
+    const replenishment=b.purpose==="reposición";
+    const result=await transaction(async db=>{
+      const fingerprint=JSON.stringify([b.projectId||null,b.taskId||null,area,needed,replenishment,b.lines.map(l=>[l.item,Number(l.quantity)])]);
+      const inserted=await db.query("INSERT INTO auteco_requisitions(id,created_by,requester,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[id,req.user.id,req.user.nombre,JSON.stringify({fingerprint})]);
+      if(!inserted.rowCount){
+        const prior=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1",[id])).rows[0];
+        assert(prior.created_by===req.user.id && prior.data.fingerprint===fingerprint,"Referencia de requisición ya utilizada.",409);
+        return prior;
+      }
+      const project=b.projectId?await getProject(db,b.projectId,true):null;
+      assert(!project || !["archivado","liberado"].includes(project.data.status),"Unidad cerrada.",409);
+      if(b.taskId){
+        const task=await db.query("SELECT id FROM auteco_records WHERE id=$1 AND project_id=$2 AND kind='task' AND retired_at IS NULL AND data->>'status'<>'cancelado' FOR SHARE",[b.taskId,project?.id||null]);
+        assert(task.rowCount,"La actividad debe pertenecer a la unidad.");
+      }
+      const ids=b.lines.map(l=>required(l.item,80));
+      assert(new Set(ids).size===ids.length,"Agrupa cada artículo en una sola partida.");
+      const rows=(await db.query("SELECT * FROM auteco_stock_items WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE",[ids])).rows;
+      const lines=[];
+      for(const raw of b.lines){
+        const item=rows.find(i=>i.id===raw.item), requested=decimal(raw.quantity,3,true);
+        assert(item,"Artículo fuera del catálogo.");
+        assert(item.category!=="Herramienta"||Number.isInteger(requested),"Solicita herramientas por pieza.");
+        const reserved=replenishment?0:Math.min(requested,qty(item.balance-item.reserved));
+        await db.query("UPDATE auteco_stock_items SET reserved=reserved+$2 WHERE id=$1",[item.id,reserved]);
+        lines.push({id:randomUUID(),item:item.id,name:item.name,unit:item.unit,category:item.category,requested,reserved,shortage:qty(requested-reserved),stage:reserved===requested?"existencia":"pendiente",received:0,issued:0,returned:0,history:[]});
+      }
+      const data={fingerprint,replenishment,area,needed,taskId:b.taskId||null,unit:project?.data.unit||"Planta general",lines};
+      return (await db.query("UPDATE auteco_requisitions SET project_id=$2,data=$3 WHERE id=$1 RETURNING *",[id,project?.id||null,JSON.stringify(data)])).rows[0];
+    });
+    res.status(201).json(result);
+  }));
+  router.post("/procurement/:id/action",wrap(async(req,res)=>{
+    const b=req.body,action=b.action;
+    const physical=["receive","issue","return"].includes(action);
+    assert(physical?store(req):["amend","withdraw"].includes(action)?(req.user.role==="admin"||req.floorSupervisor):action==="resubmit"?requester(req):buyer(req),"Tu rol no puede realizar esta operación.",403);
+    res.json(await transaction(async db=>{
+      const row=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+      assert(row,"Requisición inexistente.",404);
+      assert(row.version===b.version,"La requisición cambió. Actualiza antes de continuar.",409);
+      const l=row.data.lines.find(line=>line.id===b.line);
+      assert(l,"Partida inexistente.",404);
+      const actor=req.user.nombre,at=new Date().toISOString();
+      let note="";
+      if(action==="amend" || action==="withdraw"){
+        assert(!l.issued && !l.received && !l.orderRef && l.stage!=="retirada","Solo puedes corregir una partida antes del pedido o surtido.",409);
+        const item=(await db.query("SELECT balance,reserved FROM auteco_stock_items WHERE id=$1 FOR UPDATE",[l.item])).rows[0];
+        const requested=action==="amend"?decimal(b.quantity,3,true):0;
+        assert(l.category!=="Herramienta" || Number.isInteger(requested),"Las herramientas se cuentan por pieza.");
+        note=required(b.note,500)+" · "+l.requested+" → "+requested+" "+l.unit;
+        const reserved=row.data.replenishment?0:Math.min(requested,qty(item.balance-item.reserved+l.reserved));
+        await db.query("UPDATE auteco_stock_items SET reserved=reserved+$2 WHERE id=$1",[l.item,qty(reserved-l.reserved)]);
+        l.requested=requested;l.reserved=reserved;l.shortage=qty(requested-reserved);
+        l.stage=action==="withdraw"?"retirada":l.shortage?"pendiente":"existencia";
+        delete l.quote;l.options=[];
+      }else if(action==="authorize" || action==="offer"){
+        assert(["pendiente","autorizada"].includes(l.stage),"La partida ya fue procesada.",409);
+        const packs=decimal(b.packs,3,true),pack=decimal(b.pack,3,true),price=decimal(b.price,2);
+        const ordered=qty(pack*packs),discount=decimal(b.discount,2),freight=decimal(b.freight,2),tax=decimal(b.tax,2);
+        const subtotal=money(price*packs);
+        assert(ordered>0 && ordered<=100000000 && subtotal<=1000000000 && discount<=subtotal && tax<=100 && (l.category!=="Herramienta"||Number.isInteger(ordered)),"Revisa cantidades, descuento e IVA.");
+        note=ordered!==l.shortage?required(b.note,500):text(b.note||"",500);
+        const base=money(subtotal-discount+freight),iva=money(base*tax/100);
+        const quote={supplier:required(b.supplier,160),pack,packs,price,discount,freight,tax,subtotal,iva,total:money(base+iva),ordered,actor,at,note};
+        if(action==="offer"){
+          assert(l.stage==="pendiente","La partida ya fue autorizada.",409);
+          l.options=l.options||[];
+          assert(l.options.length<30,"Se alcanzó el límite de cotizaciones.");
+          l.options.push(quote);
+        }else{l.quote=quote;l.stage="autorizada";}
+      }else if(action==="reject" || action==="clarify"){
+        assert(["pendiente","autorizada"].includes(l.stage),"La partida ya fue procesada.",409);
+        note=required(b.note,500);l.stage=action==="reject"?"rechazada":"aclaración";delete l.quote;
+      }else if(action==="resubmit"){
+        assert(l.stage==="aclaración","La partida no requiere aclaración.",409);note=required(b.note,500);l.stage="pendiente";
+      }else if(action==="order"){
+        assert(l.stage==="autorizada","Compras debe autorizar primero.",409);
+        l.orderRef=required(b.orderRef,120);l.promised=date(b.promised);assert(l.promised,"Indica la fecha prometida.");l.stage="pedida";
+      }else if(physical){
+        const n=decimal(b.quantity,3,action!=="receive");
+        assert(l.category!=="Herramienta"||Number.isInteger(n),"Las herramientas se cuentan por pieza.");
+        let delta=0,reserve=0;
+        if(action==="receive"){
+          assert(["pedida","parcial"].includes(l.stage),"Falta un pedido abierto.",409);
+          const damaged=decimal(b.damaged||0,3);
+          assert((l.category!=="Herramienta"||Number.isInteger(damaged)) && n+damaged>0 && qty(n+damaged)<=qty(l.quote.ordered-l.received),"La recepción supera el pendiente.");
+          note=required(b.ref,160)+" · Aceptado "+n+" · Dañado "+damaged;
+          l.received=qty(l.received+n);l.stage=l.received===l.quote.ordered?"recibida":"parcial";
+          delta=n;reserve=row.data.replenishment?0:Math.min(n,Math.max(0,qty(l.requested-l.issued-l.reserved)));
+        }else if(action==="issue"){
+          assert(n<=l.reserved,"Cantidad superior a la reservada.",409);
+          const holder=required(b.holder,160);note=holder+(l.category==="Herramienta"?" · "+required(b.condition,160):"");
+          l.holders=l.holders||{};const key="persona/"+holder;
+          l.holders[key]=qty((l.holders[key]||0)+n);
+          delta=-n;reserve=-n;l.issued=qty(l.issued+n);
+        }else{
+          const holder=required(b.holder,160),key="persona/"+holder;
+          assert(n<=(l.holders?.[key]||0),"La devolución supera lo entregado a esa persona.");
+          l.holders[key]=qty(l.holders[key]-n);note=holder+" · "+required(b.condition,160);
+          delta=n;l.returned=qty(l.returned+n);
+        }
+        l.reserved=qty(l.reserved+reserve);
+        const changed=await db.query("UPDATE auteco_stock_items SET balance=balance+$2,reserved=reserved+$3 WHERE id=$1 AND balance+$2>=reserved+$3 AND reserved+$3>=0 RETURNING id",[l.item,delta,reserve]);
+        assert(changed.rowCount,"Revisa existencia y reserva.",409);
+        if(delta)await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor,area,route_id,project_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",[randomUUID(),l.item,delta,"RQ-"+row.folio+" · "+note,actor,row.data.area,action!=="receive"&&l.category!=="Herramienta"?row.data.taskId:null,row.project_id]);
+      }else assert(false,"Acción desconocida.");
+      l.history.push({action,actor,actorId:req.user.id,at,note,quantity:physical?Number(b.quantity):undefined,quote:["authorize","offer"].includes(action)?l.quote:undefined});
+      return (await db.query("UPDATE auteco_requisitions SET data=$2,version=version+1 WHERE id=$1 RETURNING *",[row.id,JSON.stringify(row.data)])).rows[0];
+    }));
+  }));
+}
+module.exports={schema,register};
