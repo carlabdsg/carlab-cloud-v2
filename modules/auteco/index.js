@@ -985,6 +985,7 @@ function register(app, { pool, authRequired }) {
       const item=await db.query("INSERT INTO auteco_stock_items(id,name,category,unit,minimum,target,pack,balance) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,category,unit,minimum,target,pack,opening]);
       assert(item.rowCount,"Ese artículo ya existe.",409);
       await db.query("UPDATE auteco_stock_items SET location=$2 WHERE id=$1",[item.rows[0].id,text(req.body.location||"",120)]);
+      await require("./warehouse-qr").photo(db,assert,req.body.photo,"item",item.rows[0].id,req.user.nombre);
       if(Number(opening)>0) await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor) VALUES($1,$2,$3,'Conteo inicial',$4)",[randomUUID(),item.rows[0].id,opening,req.user.nombre]);
       return item.rows[0];
     });
@@ -1020,6 +1021,11 @@ function register(app, { pool, authRequired }) {
         assert(prior.rowCount,"Referencia de movimiento utilizada.",409);
         return;
       }
+      if(req.body.photo){
+        const photo=await require("./warehouse-qr").photo(db,assert,req.body.photo,"move",id,req.user.nombre);
+        await db.query("UPDATE auteco_stock_moves SET photo=$2 WHERE id=$1",[id,photo]);
+      }
+      if(delta<0 && stock.rows[0].category==="Herramienta")assert(-delta<=await require("./warehouse-qr").freeUnits(db,item),"Usa el préstamo de la pieza identificada.",409);
       const changed=await db.query("UPDATE auteco_stock_items SET balance=balance+$2 WHERE id=$1 AND balance+$2>=reserved RETURNING balance",[item,delta]);
       assert(changed.rowCount,"Existencia insuficiente.",409);
     });

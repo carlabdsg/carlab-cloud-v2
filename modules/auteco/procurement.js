@@ -1,4 +1,5 @@
 const {randomUUID,createHash}=require("crypto");
+const qr=require('./warehouse-qr');
 const schema=`
 ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS reserved NUMERIC NOT NULL DEFAULT 0 CHECK(reserved>=0 AND reserved<=balance);
 ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT '';
@@ -12,6 +13,7 @@ CREATE TABLE IF NOT EXISTS auteco_quote_files(
 );
 `;
 function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
+  qr.register(router,{pool,wrap,assert,text,transaction});
   const requester=req=>["admin","almacen"].includes(req.user.role)||req.floorSupervisor;
   const buyer=req=>req.user.role==="compras";
   const store=req=>req.user.role==="almacen";
@@ -45,12 +47,14 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
   router.get("/procurement",wrap(async(req,res)=>{
     assert(requester(req)||buyer(req),"Acceso reservado.",403);
     const items=(await pool.query("SELECT id,name,category,unit,balance,reserved,pack,location FROM auteco_stock_items ORDER BY name")).rows;
-    const tasks=(await pool.query("SELECT r.id,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
+    const tasks=(await pool.query("SELECT r.id,r.folio,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
     const legacyOrders=store(req)?(await pool.query(`SELECT r.id,r.folio,r.data->>'title' AS title,p.data->>'unit' AS unit
       FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id
       WHERE p.company='auteco' AND r.kind='material' AND r.retired_at IS NULL AND r.supervisor_signed=true
       AND r.approved_at IS NOT NULL AND r.data->>'status'<>'cancelado' ORDER BY r.folio DESC`)).rows:[];
-    res.json({items,tasks,legacyOrders,requests:await snapshot(pool)});
+    const tags=(await pool.query("SELECT * FROM auteco_tool_tags ORDER BY number")).rows;
+    const photos=(await pool.query("SELECT id,subject_id FROM auteco_stock_photos WHERE subject='item' ORDER BY created_at DESC")).rows;
+    res.json({items,tasks,tags,photos,legacyOrders,requests:await snapshot(pool)});
   }));
   router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
     assert(buyer(req)||requester(req),"Acceso reservado a Compras, Almacén, Admin y Supervisor.",403);
@@ -65,7 +69,7 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     const replenishment=b.purpose==="reposición";
     const file=attachment(b.attachment);
     const result=await transaction(async db=>{
-      const fingerprint=JSON.stringify([b.projectId||null,b.taskId||null,area,needed,replenishment,b.lines.map(l=>[l.item,l.newItem,Number(l.quantity),l.offer]),file?.digest,file?.name]);
+      const fingerprint=JSON.stringify([b.projectId||null,b.taskId||null,area,needed,replenishment,b.lines.map(l=>[l.item,l.newItem,Number(l.quantity),l.offer]),file?.digest,file?.name,...(b.photo?[createHash("sha256").update(String(b.photo)).digest("hex")]:[])]);
       const inserted=await db.query("INSERT INTO auteco_requisitions(id,created_by,requester,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[id,req.user.id,req.user.nombre,JSON.stringify({fingerprint})]);
       if(!inserted.rowCount){
         const prior=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1",[id])).rows[0];
@@ -106,7 +110,8 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
         }
       }
       if(file)await db.query("INSERT INTO auteco_quote_files(request_id,name,mime,bytes) VALUES($1,$2,$3,$4)",[id,file.name,file.mime,file.bytes]);
-      const data={attachment:file?{name:file.name,mime:file.mime}:null,fingerprint,replenishment,area,needed,taskId:b.taskId||null,unit:project?.data.unit||"Planta general",lines};
+      const photo=await qr.photo(db,assert,b.photo,"request",id,req.user.nombre);
+      const data={photo,attachment:file?{name:file.name,mime:file.mime}:null,fingerprint,replenishment,area,needed,taskId:b.taskId||null,unit:project?.data.unit||"Planta general",lines};
       return (await db.query("UPDATE auteco_requisitions SET project_id=$2,data=$3 WHERE id=$1 RETURNING *",[id,project?.id||null,JSON.stringify(data)])).rows[0];
     });
     res.status(201).json(result);
@@ -158,6 +163,8 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
         assert(l.stage==="autorizada","Compras debe autorizar primero.",409);
         l.orderRef=required(b.orderRef,120);l.promised=date(b.promised);assert(l.promised,"Indica la fecha prometida.");l.stage="pedida";
       }else if(physical){
+        if(["issue","return"].includes(action))required(b.holder,160);
+        await qr.track(db,assert,b,l,row);
         const n=decimal(b.quantity,3,action!=="receive");
         assert(l.category!=="Herramienta"||Number.isInteger(n),"Las herramientas se cuentan por pieza.");
         let delta=0,reserve=0;
@@ -185,9 +192,14 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
         assert(changed.rowCount,"Revisa existencia y reserva.",409);
         if(delta)await db.query("INSERT INTO auteco_stock_moves(id,item,delta,note,actor,area,route_id,project_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",[randomUUID(),l.item,delta,"RQ-"+row.folio+" · "+note,actor,row.data.area,action!=="receive"&&l.category!=="Herramienta"?row.data.taskId:null,row.project_id]);
       }else assert(false,"Acción desconocida.");
-      l.history.push({action,actor,actorId:req.user.id,at,note,quantity:physical?Number(b.quantity):undefined,quote:["authorize","offer"].includes(action)?l.quote:undefined});
+      const photo=await qr.photo(db,assert,b.photo,"request",row.id,actor);
+      if(b.tag && l.category==="Herramienta" && ["issue","return"].includes(action)){
+        const event={action:action==="issue"?"Préstamo":"Devolución",holder:b.holder.trim(),condition:text(b.condition||"",160),request:row.folio,photo,actor,at};
+        await db.query("UPDATE auteco_tool_tags SET history=history || $2::jsonb WHERE id=$1",[b.tag,JSON.stringify([event])]);
+      }
+      l.history.push({photo,tag:b.tag||undefined,action,actor,actorId:req.user.id,at,note,quantity:physical?Number(b.quantity):undefined,quote:["authorize","offer"].includes(action)?l.quote:undefined});
       return (await db.query("UPDATE auteco_requisitions SET data=$2,version=version+1 WHERE id=$1 RETURNING *",[row.id,JSON.stringify(row.data)])).rows[0];
     }));
   }));
 }
-module.exports={schema,register};
+module.exports={schema:schema+qr.schema,register};

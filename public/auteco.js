@@ -160,7 +160,7 @@
   async function api(path, { method = "GET", body, binary = false } = {}) {
     const token = localStorage.getItem("carlabToken");
     if (!token) {
-      if (qrEntry()) {
+      if (qrEntry()||new URLSearchParams(location.search || "").has("almacenqr")) {
         qrLogin();
         throw Error("Acceso QR");
       }
@@ -177,7 +177,7 @@
     });
     if (r.status === 401) {
       localStorage.removeItem("carlabToken");
-      if (qrEntry()) {
+      if (qrEntry()||new URLSearchParams(location.search || "").has("almacenqr")) {
         qrLogin();
         throw Error("Acceso QR");
       }
@@ -225,6 +225,8 @@
         boot.canReviewQuality
       )
         S.view = "inspection";
+      const whKey=!S.boot && new URLSearchParams(location.search||"").get("almacenqr");
+      if(whKey && (["compras","almacen","admin"].includes(boot.user.role)||boot.floorSupervisor))S.view=boot.user.role==="compras"?"buying":"warehouse";
       const desk={compras:"buying",almacen:"warehouse"}[boot.user.role];
       if (desk && !allowedView(S.view,boot)) S.view=desk;
       if (!allowedView(S.view, boot))
@@ -275,6 +277,10 @@
       S.bundle = bundle;
       releaseModel();
       render();
+      if(whKey){
+        const e=qrEntries().find(e=>e.kind+":"+e.id===whKey);
+        if(e)openStockRecord(e);else notify("Etiqueta no disponible para esta cuenta.",true);
+      }
       if(!desk) stockNews().catch(()=>{});
     } finally {
       if (ticket === S.loadId) $("#app")?.setAttribute("aria-busy", "false");
@@ -1058,20 +1064,186 @@
   const rqCanRequest=()=>["almacen","admin"].includes(rqRole())||S.boot.floorSupervisor;
   const rqStages={pendiente:"Por autorizar",autorizada:"Autorizada por pedir",pedida:"Pedido abierto",parcial:"Entrega parcial",recibida:"Recepción completa",existencia:"Cubierta en almacén","aclaración":"Requiere aclaración",rechazada:"Compra rechazada",retirada:"Partida retirada"};
   const rqActions={amend:"Corrigió cantidad",withdraw:"Retiró partida",offer:"Cotizó",authorize:"Autorizó",order:"Registró pedido",receive:"Recibió",issue:"Surtió",return:"Registró devolución",reject:"Rechazó",clarify:"Pidió aclaración",resubmit:"Respondió aclaración"};
+  const qrAttr=(kind,id)=>'data-kind="'+esc(kind)+'" data-id="'+esc(id)+'"';
+  function qrLink(kind,id){
+    const url=new URL("/auteco.html",location.origin);url.searchParams.set("almacenqr",kind+":"+id);return url.href;
+  }
+  function drawLabel(doc,kind,id,x,y,width){
+    const qr=window.qrcode(0,"M");qr.addData(qrLink(kind,id));qr.make();
+    const count=qr.getModuleCount(),step=width/(count+8);
+    doc.setFillColor(255,255,255);doc.rect(x,y,width,width,"F");doc.setFillColor(15,25,30);
+    for(let r=0;r<count;r++)for(let c=0;c<count;c++)if(qr.isDark(r,c))doc.rect(x+(c+4)*step,y+(r+4)*step,step+.012,step+.012,"F");
+  }
+  function qrEntries(){
+    const p=S.procurement;if(!p)return [];
+    const names=new Map(p.items.map(i=>[i.id,i.name]));
+    return [...p.items.map(i=>({kind:"item",id:i.id,title:i.name,detail:i.category+" · "+i.unit})),
+      ...(p.tags||[]).map(t=>({kind:"tool",id:t.id,title:"H-"+t.number+" · "+names.get(t.item),detail:t.holder||"Disponible"})),
+      ...p.tasks.map(t=>({kind:"task",id:t.id,title:"HR-"+t.folio+" · "+t.title,detail:S.boot.projects.find(p=>p.id===t.project_id)?.data.unit||""})),
+      ...p.requests.map(r=>({kind:"order",id:r.id,title:"RQ-"+r.folio+" · "+r.data.unit,detail:r.data.area}))];
+  }
+  function printTag(entry){
+    const doc=new window.jspdf.jsPDF({unit:"mm",format:[70,85]});
+    doc.setFontSize(10);doc.text("AUTECO   /   ALMACÉN",35,9,{align:"center"});
+    drawLabel(doc,entry.kind,entry.id,12,12,46);
+    doc.setFontSize(12);doc.text(doc.splitTextToSize(entry.title,62).slice(0,2),35,65,{align:"center"});
+    doc.setFontSize(9);doc.text(doc.splitTextToSize(entry.kind==="tool"?"Herramienta individual":entry.detail,62).slice(0,1),35,80,{align:"center"});
+    doc.save("AUTECO_etiqueta_"+entry.kind+"_"+entry.id+".pdf");
+  }
+  const photoInputs=()=>'<fieldset class="wh-photo"><legend>Foto opcional</legend><label>Tomar foto<input type="file" name="cameraPhoto" accept="image/*" capture="environment"></label><label>Elegir de galería<input type="file" name="galleryPhoto" accept="image/*"></label><img hidden alt="Foto seleccionada"></fieldset>';
+  async function photoPayload(fd){
+    const file=[fd.get("cameraPhoto"),fd.get("galleryPhoto")].find(f=>f?.size);
+    if(!file)return undefined;
+    if(file.size>25*1024*1024)throw Error("Selecciona una imagen menor a 25 MB.");
+    const url=URL.createObjectURL(file);
+    try{
+      const img=new Image();img.src=url;await img.decode();
+      const scale=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement("canvas");
+      c.width=Math.max(1,Math.round(img.width*scale));c.height=Math.max(1,Math.round(img.height*scale));
+      const g=c.getContext("2d");g.fillStyle="white";g.fillRect(0,0,c.width,c.height);g.drawImage(img,0,0,c.width,c.height);
+      return c.toDataURL("image/jpeg",.78).split(",")[1];
+    }catch{throw Error("No se pudo leer la foto. Elige una imagen JPG o PNG.");}finally{URL.revokeObjectURL(url);}
+  }
+  const photoButton=(id,label="Ver foto")=>id?btn(label,"wh-photo",'data-id="'+esc(id)+'"',"small"):"";
+  let scanSession=null;
+  function stopScanner(){
+    if(!scanSession)return;
+    clearTimeout(scanSession.timer);scanSession.stream?.getTracks().forEach(t=>t.stop());scanSession=null;
+  }
+  function qrPicker(mode,taskId=""){
+    const all=qrEntries().filter(e=>!taskId||["item","tool"].includes(e.kind));
+    const choices=needle=>all.filter(e=>foldText(e.title+" "+e.detail+" "+e.id).includes(foldText(needle))).slice(0,60)
+      .map(e=>btn(esc(e.title)+"<small>"+esc(e.detail)+"</small>","wh-open",qrAttr(e.kind,e.id)+' data-task="'+esc(taskId)+'"')).join("")||line("Sin coincidencias.");
+    dialog(taskId?"Seleccionar artículo para surtir":"Buscar o escanear",'<div class="wh-reader" id="whReader" hidden><video playsinline muted></video><p role="status"></p></div>'+
+      btn("Activar cámara","wh-camera",'data-task="'+esc(taskId)+'"',"primary")+
+      '<label class="field">Buscar por nombre, folio o código<input type="search" id="whLookup" autocomplete="off"></label><div class="wh-choices" id="whChoices">'+choices("")+'</div>');
+    $("#whLookup").oninput=e=>{$("#whChoices").innerHTML=choices(e.target.value);};
+    if(mode==="scan")startScanner(taskId);
+  }
+  async function startScanner(taskId){
+    stopScanner();const session={};scanSession=session;
+    const panel=$("#whReader"),video=panel.querySelector("video"),msg=panel.querySelector("p");
+    panel.hidden=false;msg.textContent="Centra la etiqueta QR dentro de la cámara.";
+    try{
+      const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+      if(session!==scanSession||!$("#editor").open||!video.isConnected){stream.getTracks().forEach(t=>t.stop());return;}
+      session.stream=stream;video.srcObject=stream;await video.play();
+      const c=document.createElement("canvas"),g=c.getContext("2d",{willReadFrequently:true});
+      const frame=()=>{
+        if(session!==scanSession)return;
+        if(!$("#editor").open||!video.isConnected){stopScanner();return;}
+        if(video.readyState>=2 && video.videoWidth){
+          c.width=Math.min(720,video.videoWidth);c.height=Math.round(c.width*video.videoHeight/video.videoWidth);
+          g.drawImage(video,0,0,c.width,c.height);
+          const raw=window.jsQR(g.getImageData(0,0,c.width,c.height).data,c.width,c.height)?.data;
+          if(raw){
+            let key;try{const u=new URL(raw);if(u.origin===location.origin && u.pathname==="/auteco.html")key=u.searchParams.get("almacenqr");}catch{}
+            const e=qrEntries().find(e=>key===e.kind+":"+e.id);
+            if(e && (!taskId||["item","tool"].includes(e.kind))){
+              try{openStockRecord(e,taskId);return;}catch(err){msg.textContent=err.message;}
+            }else msg.textContent="Etiqueta fuera de esta selección. Prueba con otra o busca por nombre.";
+          }
+        }
+        session.timer=setTimeout(frame,160);
+      };frame();
+    }catch{if(session===scanSession){stopScanner();msg.textContent="Cámara no disponible. Puedes buscar abajo o habilitar el permiso de cámara.";}}
+  }
+  function openStockRecord(e,taskId=""){
+    const p=S.procurement,t=p.tags?.find(t=>t.id===e.id),id=t?.item||e.id,item=p.items.find(i=>i.id===id);
+    const entries=p.requests.flatMap(r=>r.data.lines.map(l=>({r,l}))).filter(({r,l})=>
+      e.kind==="order"?r.id===e.id:e.kind==="task"?r.data.taskId===e.id:l.item===id&&(!taskId||r.data.taskId===taskId));
+    if(taskId && !entries.some(({l})=>l.reserved>0))throw Error("Ese artículo no tiene surtido pendiente en la hoja seleccionada.");
+    const attr=qrAttr(e.kind,e.id),isStore=rqRole()==="almacen",manager=isStore||canManageRequest();
+    let content=line(e.detail)+btn("Descargar etiqueta QR","wh-label",attr);
+    if(e.kind==="task")content+=btn("Escanear artículo para esta hoja","wh-scan",'data-task="'+esc(e.id)+'"',"primary")+btn("Elegir artículo manualmente","wh-search",'data-task="'+esc(e.id)+'"');
+    if(e.kind==="item"){
+      content+=line("Existencia "+item.balance+" · Reservado "+item.reserved+" · Disponible "+Number((item.balance-item.reserved).toFixed(3))+" "+item.unit);
+      if(manager){
+        content+=btn("Solicitar más","rq-new",'data-item="'+esc(id)+'"')+btn("Agregar foto","wh-addphoto",attr);
+        if(S.warehouse)content+=btn("Entrada a inventario","stock-in",'data-id="'+esc(id)+'"');
+        if(item.category==="Herramienta")content+=btn("Identificar una pieza","wh-enroll",attr);
+      }
+      content+=(p.photos||[]).filter(f=>f.subject_id===id).map(f=>photoButton(f.id)).join("");
+      content+=(p.tags||[]).filter(t=>t.item===id).map(t=>btn("H-"+t.number+" · "+esc(t.holder||"Disponible"),"wh-open",qrAttr("tool",t.id))).join("");
+    }
+    if(t){
+      content+=line("Responsable: "+(t.holder||"En almacén"));
+      if(isStore&&!t.request_id)content+=btn(t.holder?"Recibir devolución":"Prestar herramienta","wh-loan",attr,"primary");
+      content+=(t.history||[]).map(h=>line(stamp(h.at)+" · "+h.action+(h.request?" · RQ-"+h.request:"")+" · "+h.holder+" · "+h.condition)+photoButton(h.photo)).join("");
+    }
+    let printed=false;
+    for(const {r,l} of entries){
+      const data='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"'+(t?' data-tag="'+esc(t.id)+'"':"");
+      content+='<section class="rq-entry">'+line("RQ-"+r.folio+" · "+l.name+" · "+(rqStages[l.stage]||l.stage))+line("Reservado "+l.reserved+" · Surtido "+l.issued+" · "+l.unit);
+      if(l.promised && l.quote && l.received<l.quote.ordered)content+=line("Pendiente del proveedor: "+Number((l.quote.ordered-l.received).toFixed(3))+" "+l.unit+" · Entrega "+fmt(l.promised));
+      if(isStore){
+        if(l.reserved>0 && !t?.holder)content+=btn("Surtir a planta","rq-issue",data,"primary");
+        if(l.issued>l.returned && (!t||t.line_id===l.id))content+=btn("Registrar devolución","rq-return",data);
+        if(["pedida","parcial"].includes(l.stage))content+=btn("Recibir completo","rq-receive",data+' data-full="1"',"primary")+btn("Recepción parcial o daño","rq-receive",data);
+      }
+      if(rqRole()==="compras" && l.stage==="pendiente")content+=btn("Revisar y autorizar","rq-authorize",data);
+      if(rqRole()==="compras" && l.stage==="autorizada")content+=btn("Registrar pedido","rq-order",data);
+      if(e.kind==="order"&&l.quote&&!printed){content+=btn("Imprimir orden","rq-print",data);printed=true;}
+      content+='</section>';
+    }
+    dialog(esc(e.title),'<div class="wh-record">'+content+'</div>');
+  }
+  async function whAction(action,b){
+    if(action==="sheet"){
+      const rows=qrEntries().filter(e=>["item","tool"].includes(e.kind));
+      if(!rows.length)throw Error("Registra un artículo para generar etiquetas.");
+      const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"});
+      rows.forEach((e,i)=>{
+        if(i&&i%8===0)doc.addPage();
+        const x=8+(i%2)*101,y=8+(Math.floor(i/2)%4)*65;
+        doc.setDrawColor(202,211,207);doc.rect(x,y,98,61);drawLabel(doc,e.kind,e.id,x+2,y+9,43);
+        doc.setFontSize(9);doc.text("AUTECO / ALMACÉN",x+46,y+12);
+        doc.setFontSize(10);doc.text(doc.splitTextToSize(e.title,47).slice(0,5),x+46,y+21);
+        doc.setFontSize(8);doc.text(doc.splitTextToSize(e.kind==="tool"?"Herramienta individual":e.detail,47).slice(0,2),x+46,y+52);
+      });doc.save("AUTECO_etiquetas_almacen.pdf");return;
+    }
+    if(action==="tools"){
+      const entries=qrEntries().filter(e=>e.kind==="tool"||e.kind==="item"&&S.procurement.items.find(i=>i.id===e.id)?.category==="Herramienta");
+      dialog("Préstamos y devoluciones",entries.length?entries.map(e=>btn(esc(e.title)+" · "+esc(e.detail),"wh-open",qrAttr(e.kind,e.id))).join(""):line("Da de alta una herramienta en Inventario y altas."));return;
+    }
+    if(action==="scan"||action==="search"){qrPicker(action,b.dataset.task);return;}
+    if(action==="camera"){await startScanner(b.dataset.task);return;}
+    if(action==="photo"){
+      const url=URL.createObjectURL(await api("/procurement/photo/"+b.dataset.id,{binary:true}));
+      dialog("Evidencia fotográfica",'<img class="wh-picture" alt="Evidencia de planta" src="'+esc(url)+'">');closeDialog.url=url;return;
+    }
+    const e=qrEntries().find(e=>e.id===b.dataset.id&&e.kind===b.dataset.kind);
+    if(!e)throw Error("Actualiza para consultar esta etiqueta.");
+    if(action==="open"){openStockRecord(e,b.dataset.task);return;}
+    if(action==="label"){printTag(e);return;}
+    if(action==="enroll"){const tagKey=crypto.randomUUID();plantForm("Identificar una pieza",line(e.title)+line("Asigna una etiqueta a una pieza física presente en almacén."),async()=>{const t=await api("/procurement/item/"+e.id+"/tag",{method:"POST",body:{id:tagKey}});printTag({kind:"tool",id:t.id,title:"H-"+t.number+" · "+e.title,detail:"Herramienta individual"});},"Crear y descargar etiqueta",true);return;}
+    if(action==="addphoto"){plantForm("Foto del artículo",line(e.title)+photoInputs(),async fd=>api("/procurement/item/"+e.id+"/photo",{method:"POST",body:{photo:await photoPayload(fd)}}),"Guardar foto",true);return;}
+    if(action==="loan"){
+      const t=S.procurement.tags.find(t=>t.id===e.id),title=t.holder?"Recibir devolución":"Prestar herramienta";
+      plantForm(title,line(e.title)+(t.holder?line(t.holder):field("holder","Responsable","",{required:true}))+field("condition","Estado físico","",{required:true})+photoInputs(),
+        async fd=>api("/procurement/tool/"+e.id+"/move",{method:"POST",body:{action:t.holder?"back":"loan",version:t.version,condition:fd.get("condition"),holder:fd.get("holder"),photo:await photoPayload(fd)}}),title,true);
+    }
+  }
   function procurementView(){
     const warehouse=S.view==="warehouse",buyer=rqRole()==="compras",prices=S.view==="prices";
     const entries=S.procurement.requests.flatMap(r=>r.data.lines.map(l=>({r,l})));
     const lanes=warehouse?[["supply","Por surtir",l=>l.reserved>0],["incoming","Por recibir",l=>["pedida","parcial"].includes(l.stage)],["loans","Herramientas en préstamo",l=>l.category==="Herramienta"&&l.issued>l.returned],["low","Bajo mínimo",()=>false]]:
       [["pending","Por autorizar",l=>l.stage==="pendiente"],["ready","Autorizadas por pedir",l=>l.stage==="autorizada"],["follow","En seguimiento",l=>["pedida","parcial"].includes(l.stage)]];
+    if(!warehouse)lanes.push(["late","Entregas atrasadas",l=>l.promised && l.promised<today() && ["parcial","pedida"].includes(l.stage)]);
     const filter=S.rqFilter?.view===S.view?S.rqFilter.key:(S.view==="orders"?"follow":"all");
     const active=lanes.find(lane=>lane[0]===filter);
     const low=(S.warehouse?.items||[]).filter(i=>restock(i).needed);
     const headingText=warehouse?"Almacén de planta":prices?"Proveedores y precios":S.view==="orders"?"Pedidos y entregas":"Requisiciones de planta";
+    const looseLoans=(S.procurement.tags||[]).filter(t=>t.holder&&!t.request_id);
     const toolbar=prices?"":'<div class="toolbar">'+btn("Todas · "+entries.length,"rq-filter",'data-key="all" aria-pressed="'+(filter==="all")+'"')+
-      lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
-    const head=heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",(rqCanRequest()?btn("Nueva requisición","rq-new","","primary"):"")+(warehouse&&rqCanRequest()?btn("Alta de artículo","stock-new"):""));
+      lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length+(key==="loans"?looseLoans.length:0)),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
+    const urgent=l=>l.promised && l.promised<today() && ["parcial","pedida"].includes(l.stage);
+    const shortcuts='<div class="wh-launch">'+btn("Escanear QR","wh-scan","","primary")+btn("Buscar artículo, herramienta o folio","wh-search")+
+      (warehouse?btn("Recibir pedido","rq-filter",'data-key="incoming"')+btn("Surtir a planta","rq-filter",'data-key="supply"')+btn("Préstamos y devoluciones","wh-tools")+btn("Imprimir etiquetas","wh-sheet"):"")+'</div>';
+    const head=shortcuts+heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",(rqCanRequest()?btn("Nueva requisición","rq-new","","primary"):"")+(warehouse&&rqCanRequest()?btn("Alta de artículo","stock-new"):""));
     if(filter==="low" && warehouse)return head+toolbar+(low.map(i=>line(i.name+" · Disponible "+(i.balance-i.reserved)+" "+i.unit+" · "+needText(i))).join("")||line("Sin artículos bajo mínimo."));
-    const cards=entries.filter(({l})=>prices?!!l.quote:!active||active[2](l)).map(({r,l})=>{
+    const directCards=warehouse&&filter==="loans"?looseLoans.map(t=>btn("H-"+esc(t.number)+" · "+esc(t.holder),"wh-open",qrAttr("tool",t.id))).join(""):"";
+    const cards=directCards+entries.filter(({l})=>prices?!!l.quote:!active||active[2](l)).map(({r,l})=>{
       const attr='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"',button=(name,action)=>btn(name,"rq-"+action,attr,"small");
       const q=l.quote,buttons=[];
       if(canManageRequest() && !l.issued && !l.received && !l.orderRef && l.stage!=="retirada")buttons.push(button("Editar cantidad","amend"),button("Retirar partida","withdraw"));
@@ -1081,31 +1253,35 @@
       }
       if(buyer && l.stage==="autorizada")buttons.push(button("Registrar pedido","order"));
       if(q && (buyer || rqCanRequest()))buttons.push(button("Imprimir orden","print"),button("Descargar PDF","pdf"));
+      if(r.data.photo)buttons.push(photoButton(r.data.photo,"Foto de solicitud"));
       if(r.data.attachment)buttons.push(button("Descargar cotización","attachment"));
       if(rqCanRequest() && l.stage==="aclaración")buttons.push(button("Responder aclaración","resubmit"));
       if(rqRole()==="almacen"){
-        if(["pedida","parcial"].includes(l.stage))buttons.push(button("Registrar recepción","receive"));
+        if(["pedida","parcial"].includes(l.stage))buttons.push(btn("Recibir completo","rq-receive",attr+' data-full="1"',"primary"),button("Recepción parcial o daño","receive"));
         if(l.reserved>0)buttons.push(button(l.category==="Herramienta"?"Entregar en préstamo":"Surtir a planta","issue"));
         if(l.issued>l.returned)buttons.push(button("Registrar devolución","return"));
       }
       return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+'</header><h3>'+esc(l.name)+'</h3>'+
+        (urgent(l)?line("Entrega atrasada · "+fmt(l.promised)):"")+
         line((r.data.replenishment?"Reposición · ":"")+r.data.area+" · Requerido "+fmt(r.data.needed))+
         line("Solicitado "+l.requested+" "+l.unit+" · Reservado "+l.reserved+" · Faltante inicial "+l.shortage)+
+        (r.data.taskId?line("Hoja de ruta · "+(S.procurement.tasks.find(t=>t.id===r.data.taskId)?.title||"Actividad vinculada")):"")+
         line("Recibido "+l.received+" · Surtido "+l.issued+" · Devuelto "+l.returned)+
         (q?line(q.supplier+" · "+q.packs+" presentaciones de "+q.pack+" · "+mxn(q.price)+" por presentación · Total "+mxn(q.total)):"")+
         (l.orderRef?line(l.orderRef+" · Entrega "+fmt(l.promised)+" · Pendiente "+Number((q.ordered-l.received).toFixed(3))+" "+l.unit):"")+
         (l.options?.length?'<details><summary>Comparar cotizaciones · '+l.options.length+'</summary>'+l.options.map((o,i)=>line(o.supplier+" · "+o.packs+" × "+o.pack+" "+l.unit+" · "+mxn(o.total)+" MXN")+(buyer&&l.stage==="pendiente"?btn("Usar esta cotización","rq-authorize",attr+' data-offer="'+i+'"'):"")).join("")+'</details>':"")+
         '<details><summary>Detalle e historial</summary>'+line("Solicitó "+r.requester+" · "+purchaseStamp(r.created_at))+
         (r.data.taskId?line("Hoja de ruta · "+(S.procurement.tasks.find(t=>t.id===r.data.taskId)?.title||r.data.taskId)):"")+
-        (l.history||[]).map(h=>line(purchaseStamp(h.at)+" · "+h.actor+" · "+rqActions[h.action]+(h.quantity!=null?" · "+h.quantity+" "+l.unit:"")+(h.note?" · "+h.note:""))).join("")+'</details><footer>'+buttons.join("")+'</footer></article>';
+        (l.history||[]).map(h=>line(purchaseStamp(h.at)+" · "+h.actor+" · "+rqActions[h.action]+(h.quantity!=null?" · "+h.quantity+" "+l.unit:"")+(h.note?" · "+h.note:""))+photoButton(h.photo)).join("")+'</details><footer>'+buttons.join("")+'</footer></article>';
     }).join("");
     const previous=warehouse && S.procurement.legacyOrders?.length?'<details class="panel"><summary>Solicitudes individuales autorizadas · '+S.procurement.legacyOrders.length+'</summary>'+S.procurement.legacyOrders.map(o=>'<p>'+esc("MAT-"+o.folio+" · "+o.unit+" · "+o.title)+" "+btn("Abrir PDF para imprimir","purchase-pdf",'data-id="'+esc(o.id)+'"',"small")+'</p>').join("")+'</details>':"";
     return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line("Sin partidas en esta bandeja."):"")+previous;
   }
   function procurementPDF(r,printTab=null){
     const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"}),lines=r.data.lines.filter(l=>l.quote);
+    if(r.id)drawLabel(doc,"order",r.id,173,6,32);
     doc.setFontSize(18);doc.text("AUTECO | Orden de compra",14,20);
-    doc.setFontSize(10);doc.text("RQ-"+r.folio+"   |   "+r.data.unit+"   |   "+r.data.area,14,30,{maxWidth:180});
+    doc.setFontSize(10);doc.text("RQ-"+r.folio+"   |   "+r.data.unit+"   |   "+r.data.area,14,30,{maxWidth:150});
     doc.autoTable({startY:40,body:[["Solicitó",r.requester,purchaseStamp(r.created_at)],["Fecha requerida",fmt(r.data.needed),"MXN"]]});
     doc.autoTable({startY:doc.lastAutoTable.finalY+5,head:[["Artículo / proveedor","Presentación","Costo","Importe autorizado"]],body:lines.map(l=>{
       const q=l.quote;return [l.name+"\n"+q.supplier+(l.orderRef?"\nPedido "+l.orderRef:""),q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
@@ -1142,7 +1318,7 @@
         field("taskId","Hoja de ruta","",{items:[["","Sin hoja de ruta"],...ctx.tasks.map(t=>[t.id,(S.boot.projects.find(p=>p.id===t.project_id)?.data.unit||"")+" · "+t.title])]})+
         field("area","Área de destino","",{required:true})+field("needed","Fecha requerida",today(),{type:"date",required:true})+
         '<details><summary>Requisiciones y pedidos abiertos · '+pending.length+'</summary>'+pending.map(line).join("")+'</details><div class="field full" id="rqRows">'+row()+'</div>' +btn("Agregar partida","rq-add")+
-        '<label class="field full">Cotización del proveedor (opcional)<input type="file" name="quoteFile" accept=".pdf,.jpg,.jpeg,.png"><small>PDF, JPG o PNG · Hasta 4 MB por requisición.</small></label>',
+        '<label class="field full">Cotización del proveedor (opcional)<input type="file" name="quoteFile" accept=".pdf,.jpg,.jpeg,.png"><small>PDF, JPG o PNG · Hasta 4 MB por requisición.</small></label>'+photoInputs(),
         async fd=>{
           const lines=Array.from(document.querySelectorAll("#rqRows [data-rq-row]"),el=>{
             const val=k=>el.querySelector('[name="'+k+'"]').value.trim();
@@ -1158,7 +1334,7 @@
             const base64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=()=>reject(Error("No se pudo leer la cotización."));reader.readAsDataURL(f);});
             attachment={name:f.name,base64};
           }
-          await api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines,attachment}});
+          await api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines,attachment,photo:await photoPayload(fd)}});
         },"Enviar requisición",true);
       const form=document.querySelector("#editForm"), unit=form.elements.projectId,task=form.elements.taskId;
       form.addEventListener("change",event=>{
@@ -1168,6 +1344,7 @@
       });
       const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value).map(t=>[t.id,t.title])],"");};
       unit.addEventListener("change",refreshTasks);refreshTasks();
+      if(b.dataset.item)form.querySelector('[name="item"]').value=b.dataset.item;
       return;
     }
     const r=ctx.requests.find(r=>r.id===b.dataset.rq),l=r?.data.lines.find(l=>l.id===b.dataset.line);
@@ -1196,11 +1373,23 @@
         str("supplier","Proveedor",q.supplier)+num("pack","Unidades por presentación",pack)+num("packs","Presentaciones a comprar",q.packs||Math.ceil(l.shortage/pack))+num("price","Precio por presentación · MXN",q.price??"")+
         num("discount","Descuento · MXN",q.discount||0)+num("freight","Flete · MXN",q.freight||0)+num("tax","IVA (%)",q.tax??0)+field("note","Motivo si cambia la cantidad",q.note||"")+'<strong class="field full" id="rqTotal"></strong>';
     }else if(action==="order"){title="Registrar pedido";form=str("orderRef","Folio del proveedor")+field("promised","Fecha prometida","",{type:"date",required:true});}
-    else if(action==="receive"){title="Recibir pedido";form=num("quantity","Cantidad aceptada",0)+num("damaged","Cantidad dañada",0)+str("ref","Remisión o referencia");}
+    else if(action==="receive"){title="Recibir pedido";form=num("quantity","Cantidad aceptada",b.dataset.full?Number((l.quote.ordered-l.received).toFixed(3)):0)+num("damaged","Cantidad dañada",0)+str("ref","Remisión o referencia");}
     else if(action==="issue"){title=l.category==="Herramienta"?"Entregar herramienta":"Surtir material";form=num("quantity","Cantidad a entregar",l.reserved)+str("holder","Técnico responsable")+(l.category==="Herramienta"?str("condition","Estado al entregar"):"");}
     else if(action==="return"){title="Registrar devolución";form=num("quantity","Cantidad devuelta","")+field("holder","Responsable","",{required:true,items:Object.entries(l.holders||{}).filter(([,n])=>n>0).map(([key,n])=>[key.slice(8),key.slice(8)+" · "+n])})+str("condition","Estado o motivo");}
     else{title={clarify:"Pedir aclaración",reject:"Rechazar compra",resubmit:"Responder aclaración"}[action];form=str("note","Motivo o aclaración");}
-    plantForm(title,line("RQ-"+r.folio+" · "+l.name)+form,fd=>api("/procurement/"+r.id+"/action",{method:"POST",body:{...Object.fromEntries(fd),action,version:r.version,line:l.id}}),title,true);
+    if(["issue","return"].includes(action)&&l.category==="Herramienta"){
+      const tags=(ctx.tags||[]).filter(t=>t.item===l.item && (action==="issue"?!t.holder:t.line_id===l.id));
+      if(tags.length)form+=field("tag","Pieza identificada",b.dataset.tag||"",{items:[["","Pieza sin etiqueta"],...tags.map(t=>[t.id,"H-"+t.number+(t.holder?" · "+t.holder:"")])]});
+    }
+    if(action==="receive")form+=field("receivedPacks","Presentaciones completas recibidas","",{type:"number",min:0,hint:"Calcula la cantidad aceptada usando la presentación autorizada."});
+    plantForm(title,line("RQ-"+r.folio+" · "+l.name)+form+photoInputs(),async fd=>api("/procurement/"+r.id+"/action",{method:"POST",body:{...Object.fromEntries([...fd].filter(([k])=>!["cameraPhoto","galleryPhoto"].includes(k))),action,version:r.version,line:l.id,photo:await photoPayload(fd)}}),title,true);
+    const movementForm=document.querySelector("#editForm");
+    if(action==="receive")movementForm.elements.receivedPacks.oninput=e=>{if(e.target.value!=="")movementForm.elements.quantity.value=Number((Number(e.target.value)*l.quote.pack).toFixed(3));};
+    if(movementForm.elements.tag){
+      const sync=()=>{const tag=(ctx.tags||[]).find(t=>t.id===movementForm.elements.tag.value);
+        if(tag){movementForm.elements.quantity.value=1;if(tag.holder)movementForm.elements.holder.value=tag.holder;}
+      };movementForm.elements.tag.onchange=sync;sync();
+    }
     if(action==="authorize"||action==="offer"){
       const el=document.querySelector("#editForm");
       const update=()=>{const v=k=>Number(el.elements[k].value),base=v("price")*v("packs")-v("discount")+v("freight");document.querySelector("#rqTotal").textContent="Total a autorizar · "+mxn(base*(1+v("tax")/100))+" MXN";};
@@ -2664,7 +2853,7 @@
   function qrLogin() {
     const target = $("#app");
     target.innerHTML =
-      '<div class="boot"><div class="plant-login"><strong>AUTECO</strong><h1>Acceso a la unidad</h1><form id="qrLogin"><label>Correo<input type="email" name="email" autocomplete="username" required></label><label>Contraseña<input type="password" name="password" autocomplete="current-password" required></label><p role="alert"></p><button class="primary">Entrar a mi jornada</button></form></div></div>';
+      '<div class="boot"><div class="plant-login"><strong>AUTECO</strong><h1>'+ (qrEntry()?"Acceso a la unidad":"Acceso a Almacén y Compras") +'</h1><form id="qrLogin"><label>Correo<input type="email" name="email" autocomplete="username" required></label><label>Contraseña<input type="password" name="password" autocomplete="current-password" required></label><p role="alert"></p><button class="primary">Entrar a mi jornada</button></form></div></div>';
     target.setAttribute("aria-busy", "false");
     $("#qrLogin").onsubmit = async (e) => {
       e.preventDefault();
@@ -3058,16 +3247,16 @@
       return '<section class="panel"><h2>'+({Insumo:'Insumos',Herramienta:'Herramientas','Refacción':'Refacciones'}[category])+' · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
         '<article class="card" data-stock-name="'+esc(foldText(i.name))+'" '+(!foldText(i.name).includes(foldText(S.stockSearch))?'hidden':'')+'><h3>'+esc(i.name)+'</h3><h2>'+esc(Number(i.balance))+' <small>'+esc(i.unit)+'</small></h2>'+
         line((i.location?i.location+" · ":"")+"Disponible "+Number((i.balance-(i.reserved||0)).toFixed(3))+" · Reservado "+Number(i.reserved||0))+line(Number(i.target)?"Mínimo "+Number(i.minimum)+" · Meta "+Number(i.target):"Reposición sin configurar")+
-        (writable?btn("Reposición","stock-config",'data-id="'+esc(i.id)+'"',"small")+btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Editar ficha","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
+        (S.procurement?btn("Ficha y QR","wh-open",qrAttr("item",i.id)):"")+(writable?btn("Reposición","stock-config",'data-id="'+esc(i.id)+'"',"small")+btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Editar ficha","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
       ).join("")+'</div>'+(!rows.length?line("Sin artículos registrados."):"")+'</section>';
     }).join("");
-    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",btn("Preparar un lote","stock-plan")+(writable?btn("Alta de artículo","stock-new","","primary"):""))+categories+replenish+templates+toolbar+groups+report+
-      '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+[m.bus,m.folio && "HR-"+m.folio,m.area,m.note].filter(Boolean).join(" · "))).join("")+'</details>';
+    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",(S.procurement?btn("Escanear QR","wh-scan"):"")+btn("Preparar un lote","stock-plan")+(writable?btn("Alta de artículo","stock-new","","primary"):""))+categories+replenish+templates+toolbar+groups+report+
+      '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+[m.bus,m.folio && "HR-"+m.folio,m.area,m.note].filter(Boolean).join(" · "))+photoButton(m.photo)).join("")+'</details>';
   }
   function stockForm(action,id,template=[],category="Insumo") {
     if(action==="stock-new")return plantForm("Alta de artículo",field("name","Artículo, medida y especificación",template[0] || "",{required:true})+
-      field("location","Ubicación física","")+field("category","Tipo",category,{items:["Insumo","Herramienta","Refacción"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings(),
-      fd=>api("/warehouse/items",{method:"POST",body:Object.fromEntries(fd)}),"Crear artículo",true);
+      field("location","Ubicación física","")+field("category","Tipo",category,{items:["Insumo","Herramienta","Refacción"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings()+photoInputs(),
+      async fd=>api("/warehouse/items",{method:"POST",body:{...Object.fromEntries(fd),photo:await photoPayload(fd)}}),"Crear artículo",true);
     const item=S.warehouse.items.find(i=>i.id===id);
     if(!item)return;
     if(action==="stock-config")return plantForm("Reposición · "+esc(item.name),line("Todas las cantidades se expresan en "+item.unit+".")+stockSettings(item),
@@ -3076,10 +3265,11 @@
       fd=>api("/warehouse/items",{method:"POST",body:{id:item.id,name:fd.get("name"),location:fd.get("location"),category:item.category,unit:item.unit}}),"Guardar nombre",true);
     const key=crypto.randomUUID(),type=action==="stock-in"?"entrada":"salida";
     plantForm(type==="entrada"?"Entrada al almacén":"Salida del almacén",line(item.name+" · Disponible: "+item.balance+" "+item.unit)+
-      field("quantity","Cantidad ("+esc(item.unit)+")","",{type:"number",required:true,min:0})+
+      (type==="entrada"?field("stockPacks","Presentaciones recibidas","",{type:"number",min:0,hint:"Cada presentación contiene "+Number(item.pack||1)+" "+esc(item.unit)+"."}):"")+field("quantity","Cantidad ("+esc(item.unit)+")","",{type:"number",required:true,min:0})+
       (type==="salida"?field("area","Área de destino","",{required:true,items:[["","Selecciona el área"],...new Set([...stages().map(s=>s.name),...records("task").map(r=>r.data.station).filter(Boolean),"Servicios generales"])]}):"")+
-      field("note","Referencia, destino o responsable","",{required:true,full:true}),
-      fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),area:fd.get("area"),note:fd.get("note")}}),"Registrar movimiento",true);
+      field("note","Referencia, destino o responsable","",{required:true,full:true})+photoInputs(),
+      async fd=>api("/warehouse/moves",{method:"POST",body:{id:key,item:id,type,quantity:fd.get("quantity"),area:fd.get("area"),note:fd.get("note"),photo:await photoPayload(fd)}}) ,"Registrar movimiento",true);
+    if(type==="entrada"){const f=$("#editForm");f.elements.stockPacks.oninput=e=>{if(e.target.value!=="")f.elements.quantity.value=Number((Number(e.target.value)*Number(item.pack||1)).toFixed(3));};}
   }
   function view() {
     if(S.procurement && ["buying","warehouse","orders","prices"].includes(S.view)){
@@ -3163,6 +3353,7 @@
       !confirm("Tienes cambios sin guardar. ¿Cerrar el formulario?")
     )
       return;
+    stopScanner();
     $("#editor").close();
     document.body.classList.remove("modal-open");
     if (closeDialog.url) {
@@ -3171,6 +3362,7 @@
     }
   }
   function dialog(title, content, submit, reviewActions = null) {
+    stopScanner();
     const el = $("#editor");
     el.classList.toggle("qc-dialog", reviewActions !== null);
     el.classList.remove("qc-confirm");
@@ -3930,6 +4122,7 @@
       table("Periodo de planificación", ["Desde", "Hasta"], [[a, b]]);
     }
     if (taskId) {
+      drawLabel(doc,"task",taskId,162,y,35);y+=38;
       const t = ts[0];
       table(
         "Hoja de ruta HR-" + t.folio,
@@ -4062,6 +4255,14 @@
     await load();
     notify("Actividad actualizada.");
   }
+  window.addEventListener("pagehide",stopScanner);
+  document.addEventListener("change",e=>{
+    if(!["cameraPhoto","galleryPhoto"].includes(e.target.name))return;
+    const box=e.target.closest(".wh-photo"),img=box.querySelector("img"),file=e.target.files[0];
+    if(!file)return;
+    box.querySelectorAll("input").forEach(input=>{if(input!==e.target)input.value="";});
+    const url=URL.createObjectURL(file);img.onload=img.onerror=()=>URL.revokeObjectURL(url);img.src=url;img.hidden=false;
+  });
   document.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-action]");
     if (!b) return;
@@ -4101,6 +4302,7 @@
           fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
         return;
       }
+      if(a.startsWith("wh-")){await whAction(a.slice(3),b);return;}
       if(a.startsWith("rq-")){await procurementAction(a.slice(3),b);return;}
       if(a==="buy-edit" || a==="buy-remove"){
         const r=find(b.dataset.id);
