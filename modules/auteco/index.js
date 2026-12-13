@@ -468,7 +468,7 @@ function register(app, { pool, authRequired }) {
       const buyer=req.user.role==="compras";
       if (/^\/procurement(?:\/|$)/.test(req.path)) return canAccess(req.user)?next():res.sendStatus(403);
       const read=req.method==="GET" && (req.path==="/bootstrap" ||
-        (buyer ? /^\/(?:buying-units|purchases)\/[^/]+$/.test(req.path) : req.path==="/warehouse"));
+        (buyer ? /^\/(?:buying-units|purchases)\/[^/]+$/.test(req.path) : (req.path==="/warehouse" || (/^\/purchases\/[^/]+$/.test(req.path)&&req.query.export==="1"))));
       const write=req.method==="POST" && (buyer
         ? /^\/purchases\/[^/]+\/(quote|order|approve)$/.test(req.path)
         : ["/warehouse/items","/warehouse/moves"].includes(req.path));
@@ -1618,7 +1618,7 @@ function register(app, { pool, authRequired }) {
         [req.params.id, restricted(req), req.user.id],
       );
       assert(result.rows[0], "Solicitud no disponible.", 404);
-      if(req.query.export==="1") assert(req.user.role==="compras","Solo Compras puede emitir el PDF oficial.",403);
+      if(req.query.export==="1") assert(["compras","almacen","admin"].includes(req.user.role)||req.floorSupervisor,"Acceso reservado para imprimir la orden.",403);
       if(req.query.export==="1")assert(result.rows[0].supervisor_signed && result.rows[0].approved_at && result.rows[0].data.status!=="cancelado","Compras debe autorizar antes de exportar.",409);
       res.json(result.rows[0]);
     }),

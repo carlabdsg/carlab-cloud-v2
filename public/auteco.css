@@ -1776,3 +1776,29 @@ body.modal-open {
 .brief-fact small { color:var(--quiet); font-size:11px; }
 .brief-fact p { margin:2px 0 6px; }
 .director-record .supply-meter { width:100%; margin-bottom:8px; }
+
+/* Almacén · operación, inventario y captura de partidas */
+.stock-desk .stock-switch{display:inline-flex;gap:4px;padding:4px;background:#e9edf0;border-radius:12px;margin-bottom:16px}
+.stock-switch button{background:transparent;border:0;color:#455363;min-height:42px;padding:8px 16px}
+.stock-switch button[aria-pressed=true]{background:#fff;color:#26384a;box-shadow:0 1px 5px #23324620}
+.stock-desk .heading{background:#fff;border:1px solid #dce2e6;border-left:4px solid #71877d;border-radius:14px;padding:clamp(16px,3vw,30px);margin-bottom:14px}
+.stock-desk .heading+.toolbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px}
+.stock-desk .heading+.toolbar button{min-height:54px;border-radius:12px;text-align:left}
+.stock-desk .work-ticket,.stock-desk [data-stock-name]{border-top:3px solid #9eaea6}
+.stock-desk .work-ticket footer{display:flex;flex-wrap:wrap;gap:6px}
+.stock-desk [data-stock-name] h2{font-size:1.7rem;letter-spacing:-.04em;margin:.5rem 0}
+#rqRows{display:grid;gap:12px}
+.rq-entry{padding:16px;border:1px solid #d9e0e4;border-radius:12px;background:#fbfcfc;display:grid;grid-template-columns:2fr 1fr;gap:12px}
+.rq-entry-head,.rq-terms,.rq-entry fieldset{grid-column:1/-1}
+.rq-entry-head{display:flex;align-items:center;justify-content:space-between}
+.rq-entry fieldset{margin:0;border:0;padding:0;display:grid;grid-template-columns:1fr 2fr 1fr;gap:10px}
+.rq-entry fieldset[hidden]{display:none}
+.rq-terms summary{cursor:pointer;color:#384f48;font-weight:600}
+.rq-terms[open]{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.rq-terms summary{grid-column:1/-1}
+@media(max-width:640px){.rq-entry,.rq-entry fieldset,.rq-terms[open]{grid-template-columns:1fr}.stock-desk .stock-switch{display:flex}.stock-switch button{flex:1}}
+.stock-launch{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:12px 0}
+.stock-launch button{background:#fff;color:#223c34;border:1px solid #d9e3dd;border-radius:14px;text-align:left;padding:18px;display:grid;grid-template-columns:1fr auto;align-items:center;min-height:80px}
+.stock-launch small{grid-column:1;font-size:.78rem;color:#53675e}
+.stock-launch span{grid-column:2;grid-row:1/3;padding:.4rem;background:#eef4f0;border-radius:50%;line-height:1}
+.stock-launch button:is(:hover,:focus-visible){border-color:#718c7c;background:#f7faf8}

@@ -135,7 +135,7 @@
   ]);
   const canManageRequest = () => S.boot?.user?.role === "admin" || !!S.boot?.floorSupervisor;
   const btn = (label, action, extra = "", cls = "") =>
-    (["purchase-pdf","purchase-approve","plant-receipt"].includes(action) && S.boot?.user.role!=="compras") || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
+    (action==="purchase-pdf" && !["admin","almacen","compras"].includes(S.boot?.user.role) && !S.boot?.floorSupervisor) || (["purchase-approve","plant-receipt"].includes(action) && S.boot?.user.role!=="compras") || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
       ? ""
       : `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const opt = (value, label, selected) =>
@@ -1066,10 +1066,10 @@
     const filter=S.rqFilter?.view===S.view?S.rqFilter.key:(S.view==="orders"?"follow":"all");
     const active=lanes.find(lane=>lane[0]===filter);
     const low=(S.warehouse?.items||[]).filter(i=>restock(i).needed);
-    const headingText=warehouse?"Operación de almacén":prices?"Proveedores y precios":S.view==="orders"?"Pedidos y entregas":"Requisiciones de planta";
+    const headingText=warehouse?"Almacén de planta":prices?"Proveedores y precios":S.view==="orders"?"Pedidos y entregas":"Requisiciones de planta";
     const toolbar=prices?"":'<div class="toolbar">'+btn("Todas · "+entries.length,"rq-filter",'data-key="all" aria-pressed="'+(filter==="all")+'"')+
       lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
-    const head=heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",rqCanRequest()?btn("Solicitar material","rq-new","","primary"):"");
+    const head=heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",(rqCanRequest()?btn("Nueva requisición","rq-new","","primary"):"")+(warehouse&&rqCanRequest()?btn("Alta de artículo","stock-new"):""));
     if(filter==="low" && warehouse)return head+toolbar+(low.map(i=>line(i.name+" · Disponible "+(i.balance-i.reserved)+" "+i.unit+" · "+needText(i))).join("")||line("Sin artículos bajo mínimo."));
     const cards=entries.filter(({l})=>prices?!!l.quote:!active||active[2](l)).map(({r,l})=>{
       const attr='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"',button=(name,action)=>btn(name,"rq-"+action,attr,"small");
@@ -1077,10 +1077,11 @@
       if(canManageRequest() && !l.issued && !l.received && !l.orderRef && l.stage!=="retirada")buttons.push(button("Editar cantidad","amend"),button("Retirar partida","withdraw"));
       if(buyer && l.stage==="pendiente")buttons.push(button("Agregar cotización","offer"));
       if(buyer && ["pendiente","autorizada"].includes(l.stage)){
-        buttons.push(button(q?"Revisar autorización":"Cotizar y autorizar","authorize"),button("Pedir aclaración","clarify"),button("Rechazar compra","reject"));
+        buttons.push(button(q?"Revisar autorización":l.options?.length?"Revisar y autorizar cotización":"Cotizar y autorizar","authorize"),button("Pedir aclaración","clarify"),button("Rechazar compra","reject"));
       }
       if(buyer && l.stage==="autorizada")buttons.push(button("Registrar pedido","order"));
-      if(buyer && q)buttons.push(button("PDF autorizado","pdf"));
+      if(q && (buyer || rqCanRequest()))buttons.push(button("Imprimir orden","print"),button("Descargar PDF","pdf"));
+      if(r.data.attachment)buttons.push(button("Descargar cotización","attachment"));
       if(rqCanRequest() && l.stage==="aclaración")buttons.push(button("Responder aclaración","resubmit"));
       if(rqRole()==="almacen"){
         if(["pedida","parcial"].includes(l.stage))buttons.push(button("Registrar recepción","receive"));
@@ -1098,28 +1099,40 @@
         (r.data.taskId?line("Hoja de ruta · "+(S.procurement.tasks.find(t=>t.id===r.data.taskId)?.title||r.data.taskId)):"")+
         (l.history||[]).map(h=>line(purchaseStamp(h.at)+" · "+h.actor+" · "+rqActions[h.action]+(h.quantity!=null?" · "+h.quantity+" "+l.unit:"")+(h.note?" · "+h.note:""))).join("")+'</details><footer>'+buttons.join("")+'</footer></article>';
     }).join("");
-    return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line("Sin partidas en esta bandeja."):"");
+    const previous=warehouse && S.procurement.legacyOrders?.length?'<details class="panel"><summary>Solicitudes individuales autorizadas · '+S.procurement.legacyOrders.length+'</summary>'+S.procurement.legacyOrders.map(o=>'<p>'+esc("MAT-"+o.folio+" · "+o.unit+" · "+o.title)+" "+btn("Abrir PDF para imprimir","purchase-pdf",'data-id="'+esc(o.id)+'"',"small")+'</p>').join("")+'</details>':"";
+    return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line("Sin partidas en esta bandeja."):"")+previous;
   }
-  function procurementPDF(r){
+  function procurementPDF(r,printTab=null){
     const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"}),lines=r.data.lines.filter(l=>l.quote);
-    doc.setFontSize(18);doc.text("AUTECO | Autorización de compra",14,20);
+    doc.setFontSize(18);doc.text("AUTECO | Orden de compra",14,20);
     doc.setFontSize(10);doc.text("RQ-"+r.folio+"   |   "+r.data.unit+"   |   "+r.data.area,14,30,{maxWidth:180});
     doc.autoTable({startY:40,body:[["Solicitó",r.requester,purchaseStamp(r.created_at)],["Fecha requerida",fmt(r.data.needed),"MXN"]]});
     doc.autoTable({startY:doc.lastAutoTable.finalY+5,head:[["Artículo / proveedor","Presentación","Costo","Importe autorizado"]],body:lines.map(l=>{
-      const q=l.quote;return [l.name+"\n"+q.supplier,q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
+      const q=l.quote;return [l.name+"\n"+q.supplier+(l.orderRef?"\nPedido "+l.orderRef:""),q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
     })});
     doc.autoTable({head:[["Partida","Descuento","Flete","IVA","Autorizó / fecha"]],body:lines.map(l=>[l.name,mxn(l.quote.discount),mxn(l.quote.freight),mxn(l.quote.iva),l.quote.actor+"\n"+purchaseStamp(l.quote.at)])});
     let y=doc.lastAutoTable.finalY+12;if(y>235){doc.addPage();y=25;}
     doc.text("Total autorizado: "+mxn(lines.reduce((sum,l)=>sum+l.quote.total,0))+" MXN",14,y);
     doc.text("___________________      ___________________      ___________________",14,y+20);
     doc.text("Solicitante                         Compras                               Almacén",14,y+26);
-    doc.save("AUTECO_RQ-"+r.folio+".pdf");
+    if(printTab){
+      doc.autoPrint();
+      const url=URL.createObjectURL(doc.output("blob"));
+      printTab.location.replace(url);setTimeout(()=>URL.revokeObjectURL(url),300000);
+    }else doc.save("AUTECO_RQ-"+r.folio+".pdf");
   }
   async function procurementAction(action,b){
     if(action==="filter"){S.rqFilter={view:S.view,key:b.dataset.key};render();return;}
     const ctx=S.procurement||(S.procurement=await api("/procurement"));
-    const stockOptions=[["","Selecciona artículo"],...ctx.items.map(i=>[i.id,i.name+" · "+i.unit+" · disponibles "+Number((i.balance-i.reserved).toFixed(3))])];
-    const row=()=>'<section class="panel" data-rq-row>'+field("item","Artículo","",{items:stockOptions,required:true})+field("quantity","Cantidad","",{type:"number",min:0.001,required:true}).replace('step="0.01"','step="0.001"')+btn("Quitar partida","rq-drop")+'</section>';
+    const stockOptions=[["","Selecciona artículo"],...ctx.items.map(i=>[i.id,i.category+" · "+i.name+" · "+i.unit+" · disponibles "+Number((i.balance-i.reserved).toFixed(3))])];
+    const row=()=>'<section class="rq-entry" data-rq-row><div class="rq-entry-head"><strong>Partida</strong>'+btn("Quitar","rq-drop","","small")+'</div>'+
+      field("item","Artículo del almacén","",{items:[...stockOptions.slice(0,1),["NEW","＋ Artículo fuera de catálogo"],...stockOptions.slice(1)],required:true})+
+      '<fieldset data-rq-custom hidden disabled>'+field("newCategory","Tipo","Insumo",{items:[["Insumo","Material o insumo"],"Herramienta","Refacción"]})+field("newName","Nombre, medida o número de parte","",{required:true})+field("newUnit","Unidad de medida","pieza",{required:true})+'<small class="field full">Al enviar, el artículo se agrega al catálogo con existencia inicial de cero. Si ya existe, se usa su ficha.</small></fieldset>'+
+      field("quantity","Cantidad solicitada","",{type:"number",min:0.001,required:true}).replace('step="0.01"','step="0.001"')+
+      '<details class="rq-terms"><summary>Agregar precios del proveedor</summary>'+field("supplier","Proveedor","")+field("pack","Unidades por presentación",1,{type:"number",min:0.001})+
+      field("packs","Presentaciones cotizadas","",{type:"number",min:0.001})+field("price","Precio por presentación · MXN","",{type:"number",min:0})+
+      field("discount","Descuento · MXN",0,{type:"number",min:0})+field("freight","Flete · MXN",0,{type:"number",min:0})+field("tax","IVA (%)",0,{type:"number",min:0,max:100})+
+      field("note","Motivo si la cantidad cotizada difiere","")+'</details></section>';
     if(action==="add"){document.querySelector("#rqRows").insertAdjacentHTML("beforeend",row());return;}
     if(action==="drop"){if(document.querySelectorAll("[data-rq-row]").length>1)b.closest("[data-rq-row]").remove();return;}
     if(action==="new"){
@@ -1128,18 +1141,51 @@
       plantForm("Nueva requisición",field("purpose","Destino del material","actividad",{items:[["actividad","Reservar para uso en planta"],["reposición","Reponer existencias de almacén"]]})+field("projectId","Unidad",S.projectId||"",{items:[["","Planta general"],...S.boot.projects.filter(p=>!["archivado","liberado"].includes(p.data.status)).map(p=>[p.id,p.data.unit])]})+
         field("taskId","Hoja de ruta","",{items:[["","Sin hoja de ruta"],...ctx.tasks.map(t=>[t.id,(S.boot.projects.find(p=>p.id===t.project_id)?.data.unit||"")+" · "+t.title])]})+
         field("area","Área de destino","",{required:true})+field("needed","Fecha requerida",today(),{type:"date",required:true})+
-        '<details><summary>Requisiciones y pedidos abiertos · '+pending.length+'</summary>'+pending.map(line).join("")+'</details><div class="field full" id="rqRows">'+row()+'</div>'+btn("Agregar partida","rq-add"),
-        fd=>api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines:fd.getAll("item").map((item,i)=>({item,quantity:fd.getAll("quantity")[i]}))}}),"Enviar requisición",true);
+        '<details><summary>Requisiciones y pedidos abiertos · '+pending.length+'</summary>'+pending.map(line).join("")+'</details><div class="field full" id="rqRows">'+row()+'</div>' +btn("Agregar partida","rq-add")+
+        '<label class="field full">Cotización del proveedor (opcional)<input type="file" name="quoteFile" accept=".pdf,.jpg,.jpeg,.png"><small>PDF, JPG o PNG · Hasta 4 MB por requisición.</small></label>',
+        async fd=>{
+          const lines=Array.from(document.querySelectorAll("#rqRows [data-rq-row]"),el=>{
+            const val=k=>el.querySelector('[name="'+k+'"]').value.trim();
+            const item=val("item"),line={quantity:val("quantity")};
+            if(item==="NEW")line.newItem={name:val("newName"),category:val("newCategory"),unit:val("newUnit")};
+            else line.item=item;
+            if(val("supplier")||val("price")||val("packs"))line.offer=Object.fromEntries(["supplier","pack","packs","price","discount","freight","tax","note"].map(k=>[k,val(k)]));
+            return line;
+          });
+          const f=fd.get("quoteFile");let attachment;
+          if(f?.name){
+            if(f.size>4194304)throw Error("La cotización supera los 4 MB.");
+            const base64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=()=>reject(Error("No se pudo leer la cotización."));reader.readAsDataURL(f);});
+            attachment={name:f.name,base64};
+          }
+          await api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines,attachment}});
+        },"Enviar requisición",true);
       const form=document.querySelector("#editForm"), unit=form.elements.projectId,task=form.elements.taskId;
+      form.addEventListener("change",event=>{
+        if(event.target.name!=="item")return;
+        const custom=event.target.closest("[data-rq-row]").querySelector("[data-rq-custom]");
+        custom.hidden=custom.disabled=event.target.value!=="NEW";
+      });
       const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value).map(t=>[t.id,t.title])],"");};
       unit.addEventListener("change",refreshTasks);refreshTasks();
       return;
     }
     const r=ctx.requests.find(r=>r.id===b.dataset.rq),l=r?.data.lines.find(l=>l.id===b.dataset.line);
     if(!l)return;
-    if(action==="pdf"){procurementPDF(await api("/procurement/"+r.id+"/pdf"));return;}
+    if(action==="pdf"||action==="print"){
+      const tab=action==="print"?window.open("about:blank","_blank"):null;
+      if(tab)tab.opener=null;
+      try{procurementPDF(await api("/procurement/"+r.id+"/pdf"),tab);}
+      catch(error){tab?.close();throw error;}
+      return;
+    }
+    if(action==="attachment"){
+      const blob=await api("/procurement/"+r.id+"/attachment",{binary:true});
+      const url=URL.createObjectURL(blob),link=document.createElement("a");
+      link.href=url;link.download=r.data.attachment.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);return;
+    }
     const num=(k,label,v)=>field(k,label,v,{type:"number",required:true,min:0}),str=(k,label,v="")=>field(k,label,v,{required:true});
-    const q=l.options?.[Number(b.dataset.offer)]||l.quote||{},stock=ctx.items.find(i=>i.id===l.item),pack=q.pack||Number(stock?.pack)||1;
+    const q=l.options?.[Number(b.dataset.offer)]||l.quote||(action==="authorize"?l.options?.[0]:null)||{},stock=ctx.items.find(i=>i.id===l.item),pack=q.pack||Number(stock?.pack)||1;
     let form,title;
     if(action==="amend"||action==="withdraw"){
       title=action==="amend"?"Corregir cantidad solicitada":"Retirar partida";
@@ -3003,23 +3049,24 @@
     const replenish='<section class="panel"><h2>Qué comprar · '+shortages.length+'</h2>'+
       (shortages.map(i=>line(i.name+" · "+needText(i))).join("")||line("Sin faltantes según los mínimos configurados."))+
       (shortages.length?btn("Copiar lista para compras","stock-copy","","small"):"")+'</section>';
+    const categories=writable?'<div class="stock-launch">'+[["Insumo","Material o insumo","Consumibles y suministros"],["Herramienta","Herramienta","Equipo para préstamo"],["Refacción","Refacción","Piezas de reemplazo"]].map(([type,label,detail])=>btn('<strong>'+label+'</strong><small>'+detail+'</small><span aria-hidden="true">＋</span>',"stock-type",'data-type="'+type+'" aria-label="Agregar '+label+'"')).join("")+'</div>':"";
     const templates=writable?'<details class="panel" '+(!items.length?"open":"")+'><summary>Alta rápida de insumos frecuentes</summary><div class="actions">'+stockTemplates.map(([name],n)=>btn(esc(name),"stock-template",'data-index="'+n+'"',"small")).join("")+'</div></details>':"";
     const toolbar='<div class="toolbar"><input type="search" id="stockSearch" placeholder="Buscar por artículo o medida" aria-label="Buscar artículo" value="'+esc(S.stockSearch||"")+'">'+[["all","Todos"],["low","Por surtir"],["unset","Sin meta"]].map(([key,label])=>
       btn(label,"stock-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
     const groups=["Insumo","Herramienta","Refacción"].map(category=>{
       const rows=items.filter(i=>i.category===category && (filter==="all" || (filter==="low"?restock(i).needed:!Number(i.target))));
-      return '<section class="panel"><h2>'+category+'s · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
+      return '<section class="panel"><h2>'+({Insumo:'Insumos',Herramienta:'Herramientas','Refacción':'Refacciones'}[category])+' · '+rows.length+'</h2><div class="grid3">'+rows.map(i=>
         '<article class="card" data-stock-name="'+esc(foldText(i.name))+'" '+(!foldText(i.name).includes(foldText(S.stockSearch))?'hidden':'')+'><h3>'+esc(i.name)+'</h3><h2>'+esc(Number(i.balance))+' <small>'+esc(i.unit)+'</small></h2>'+
         line((i.location?i.location+" · ":"")+"Disponible "+Number((i.balance-(i.reserved||0)).toFixed(3))+" · Reservado "+Number(i.reserved||0))+line(Number(i.target)?"Mínimo "+Number(i.minimum)+" · Meta "+Number(i.target):"Reposición sin configurar")+
-        (writable?btn("Reposición","stock-config",'data-id="'+esc(i.id)+'"',"small")+btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Renombrar","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
+        (writable?btn("Reposición","stock-config",'data-id="'+esc(i.id)+'"',"small")+btn("Entrada","stock-in",'data-id="'+esc(i.id)+'"')+btn("Salida","stock-out",'data-id="'+esc(i.id)+'"')+btn("Editar ficha","stock-rename",'data-id="'+esc(i.id)+'"'):"")+'</article>'
       ).join("")+'</div>'+(!rows.length?line("Sin artículos registrados."):"")+'</section>';
     }).join("");
-    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",btn("Preparar un lote","stock-plan")+(writable?btn("Alta de artículo","stock-new","","primary"):""))+replenish+templates+toolbar+groups+report+
+    return heading("Almacén","Existencias compartidas de toda la planta AUTECO.",btn("Preparar un lote","stock-plan")+(writable?btn("Alta de artículo","stock-new","","primary"):""))+categories+replenish+templates+toolbar+groups+report+
       '<details class="panel"><summary>Últimos movimientos · '+moves.length+'</summary>'+moves.map(m=>line(stamp(m.created_at)+" · "+m.actor+" · "+m.name+" · "+(Number(m.delta)>0?"+":"")+Number(m.delta)+" "+m.unit+" · "+[m.bus,m.folio && "HR-"+m.folio,m.area,m.note].filter(Boolean).join(" · "))).join("")+'</details>';
   }
-  function stockForm(action,id,template=[]) {
+  function stockForm(action,id,template=[],category="Insumo") {
     if(action==="stock-new")return plantForm("Alta de artículo",field("name","Artículo, medida y especificación",template[0] || "",{required:true})+
-      field("location","Ubicación física","")+field("category","Tipo","Insumo",{items:["Insumo","Herramienta","Refacción"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings(),
+      field("location","Ubicación física","")+field("category","Tipo",category,{items:["Insumo","Herramienta","Refacción"]})+field("unit","Unidad de medida",template[1] || "pieza",{required:true})+field("opening","Conteo físico inicial",0,{type:"number",min:0,required:true})+stockSettings(),
       fd=>api("/warehouse/items",{method:"POST",body:Object.fromEntries(fd)}),"Crear artículo",true);
     const item=S.warehouse.items.find(i=>i.id===id);
     if(!item)return;
@@ -3037,7 +3084,12 @@
   function view() {
     if(S.procurement && ["buying","warehouse","orders","prices"].includes(S.view)){
       const main=procurementView();
-      if(S.view==="warehouse")return main+warehouseView();
+      if(S.view==="warehouse"){
+        const catalog=S.stockPage==="catalog";
+        return '<section class="stock-desk"><nav class="stock-switch" aria-label="Secciones de almacén">'+
+          btn("Operación","stock-page",'data-key="operations" aria-pressed="'+!catalog+'"')+
+          btn("Inventario y altas","stock-page",'data-key="catalog" aria-pressed="'+catalog+'"')+'</nav>'+(catalog?warehouseView():main)+'</section>';
+      }
       if(S.view==="buying" && records("material").length)return main+'<details class="panel"><summary>Solicitudes individuales anteriores</summary>'+buyingView()+'</details>';
       return main;
     }
@@ -4071,6 +4123,7 @@
       }
       if(a==="buy-new"){requestForPurchasing();return;}
       if(a==="buy-filter"){S.buyFilter=b.dataset.key;render();return;}
+      if(a==="stock-page"){S.stockPage=b.dataset.key;render();return;}
       if(a==="stock-plan"){planSupply();return;}
       if(a==="stock-copy"){
         const lines=S.warehouse.items.filter(i=>restock(i).needed).map(i=>i.name+" · Existencia: "+Number(i.balance)+" "+i.unit+" · "+needText(i));
@@ -4080,6 +4133,7 @@
         return;
       }
       if(a==="stock-news"){await stockNews(true);return;}
+      if(a==="stock-type"){stockForm("stock-new",null,[],b.dataset.type);return;}
       if(a==="stock-template"){stockForm("stock-new",null,stockTemplates[Number(b.dataset.index)]);return;}
       if(a==="stock-filter"){S.stockFilter=b.dataset.key;render();return;}
       if (["stock-config","stock-new","stock-in","stock-out","stock-rename"].includes(a)) {stockForm(a,b.dataset.id);return;}

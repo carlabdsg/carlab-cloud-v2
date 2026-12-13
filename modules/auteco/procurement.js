@@ -1,4 +1,4 @@
-const {randomUUID}=require("crypto");
+const {randomUUID,createHash}=require("crypto");
 const schema=`
 ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS reserved NUMERIC NOT NULL DEFAULT 0 CHECK(reserved>=0 AND reserved<=balance);
 ALTER TABLE auteco_stock_items ADD COLUMN IF NOT EXISTS location TEXT NOT NULL DEFAULT '';
@@ -6,6 +6,9 @@ CREATE TABLE IF NOT EXISTS auteco_requisitions(
  id TEXT PRIMARY KEY, folio BIGSERIAL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
  project_id TEXT REFERENCES auteco_projects, created_by TEXT NOT NULL, requester TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), data JSONB NOT NULL
+ );
+CREATE TABLE IF NOT EXISTS auteco_quote_files(
+ request_id TEXT PRIMARY KEY REFERENCES auteco_requisitions(id), name TEXT NOT NULL, mime TEXT NOT NULL, bytes BYTEA NOT NULL
 );
 `;
 function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
@@ -19,15 +22,38 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
   }
   const qty=n=>Math.round(n*1000)/1000;
   const money=n=>Math.round((n+Number.EPSILON)*100)/100;
+  function attachment(file){
+    if(!file)return null;
+    const name=required(file.name,180);
+    assert(typeof file.base64==="string" && file.base64.length<=5592408,"Máximo 4 MB por cotización.");
+    const bytes=Buffer.from(file.base64,"base64");
+    assert(bytes.length>0 && bytes.length<=4194304,"Archivo vacío o demasiado grande.");
+    let mime;
+    if(bytes.subarray(0,5).toString()==="%PDF-")mime="application/pdf";
+    if(bytes.subarray(0,8).toString("hex")==="89504e470d0a1a0a")mime="image/png";
+    if(bytes.subarray(0,3).toString("hex")==="ffd8ff")mime="image/jpeg";
+    assert(mime,"Selecciona un PDF, JPG o PNG válido.");
+    return {name,mime,bytes,digest:createHash("sha256").update(bytes).digest("hex")};
+  }
+  router.get("/procurement/:id/attachment",wrap(async(req,res)=>{
+    assert(buyer(req)||requester(req),"Acceso reservado.",403);
+    const f=(await pool.query("SELECT * FROM auteco_quote_files WHERE request_id=$1",[req.params.id])).rows[0];
+    assert(f,"Sin cotización adjunta.",404);
+    res.set("X-Content-Type-Options","nosniff").type(f.mime).attachment(f.name).type(f.mime).send(Buffer.from(f.bytes));
+  }));
   const snapshot=async db=>(await db.query("SELECT * FROM auteco_requisitions ORDER BY folio DESC")).rows;
   router.get("/procurement",wrap(async(req,res)=>{
     assert(requester(req)||buyer(req),"Acceso reservado.",403);
     const items=(await pool.query("SELECT id,name,category,unit,balance,reserved,pack,location FROM auteco_stock_items ORDER BY name")).rows;
     const tasks=(await pool.query("SELECT r.id,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
-    res.json({items,tasks,requests:await snapshot(pool)});
+    const legacyOrders=store(req)?(await pool.query(`SELECT r.id,r.folio,r.data->>'title' AS title,p.data->>'unit' AS unit
+      FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id
+      WHERE p.company='auteco' AND r.kind='material' AND r.retired_at IS NULL AND r.supervisor_signed=true
+      AND r.approved_at IS NOT NULL AND r.data->>'status'<>'cancelado' ORDER BY r.folio DESC`)).rows:[];
+    res.json({items,tasks,legacyOrders,requests:await snapshot(pool)});
   }));
   router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
-    assert(buyer(req),"Solo Compras puede emitir el PDF autorizado.",403);
+    assert(buyer(req)||requester(req),"Acceso reservado a Compras, Almacén, Admin y Supervisor.",403);
     const row=(await pool.query("SELECT * FROM auteco_requisitions WHERE id=$1",[req.params.id])).rows[0];
     assert(row && row.data.lines.some(l=>l.quote),"Sin partidas autorizadas.",409);
     res.json(row);
@@ -37,8 +63,9 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     const b=req.body, id=required(b.id,64), area=required(b.area,120), needed=date(b.needed);
     assert(needed && Array.isArray(b.lines) && b.lines.length && b.lines.length<=60,"Indica fecha y de 1 a 60 partidas.");
     const replenishment=b.purpose==="reposición";
+    const file=attachment(b.attachment);
     const result=await transaction(async db=>{
-      const fingerprint=JSON.stringify([b.projectId||null,b.taskId||null,area,needed,replenishment,b.lines.map(l=>[l.item,Number(l.quantity)])]);
+      const fingerprint=JSON.stringify([b.projectId||null,b.taskId||null,area,needed,replenishment,b.lines.map(l=>[l.item,l.newItem,Number(l.quantity),l.offer]),file?.digest,file?.name]);
       const inserted=await db.query("INSERT INTO auteco_requisitions(id,created_by,requester,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[id,req.user.id,req.user.nombre,JSON.stringify({fingerprint})]);
       if(!inserted.rowCount){
         const prior=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1",[id])).rows[0];
@@ -51,19 +78,35 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
         const task=await db.query("SELECT id FROM auteco_records WHERE id=$1 AND project_id=$2 AND kind='task' AND retired_at IS NULL AND data->>'status'<>'cancelado' FOR SHARE",[b.taskId,project?.id||null]);
         assert(task.rowCount,"La actividad debe pertenecer a la unidad.");
       }
-      const ids=b.lines.map(l=>required(l.item,80));
+      const ids=[];
+      for(const raw of b.lines){
+        if(!raw.newItem){ids.push(required(raw.item,80));continue;}
+        const {category}=raw.newItem,name=required(raw.newItem.name,120),unit=required(raw.newItem.unit,25);
+        assert(["Insumo","Herramienta","Refacción"].includes(category),"Selecciona el tipo de artículo.");
+        const created=await db.query("INSERT INTO auteco_stock_items(id,name,unit,category) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[randomUUID(),name,unit,category]);
+        const existing=created.rows[0] || (await db.query("SELECT id FROM auteco_stock_items WHERE lower(name)=lower($1) AND category=$2 AND lower(unit)=lower($3)",[name,category,unit])).rows[0];
+        assert(existing,"Actualiza el catálogo y vuelve a intentar.",409);ids.push(existing.id);
+      }
       assert(new Set(ids).size===ids.length,"Agrupa cada artículo en una sola partida.");
       const rows=(await db.query("SELECT * FROM auteco_stock_items WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE",[ids])).rows;
       const lines=[];
-      for(const raw of b.lines){
-        const item=rows.find(i=>i.id===raw.item), requested=decimal(raw.quantity,3,true);
+      for(const [index,raw] of b.lines.entries()){
+        const item=rows.find(i=>i.id===ids[index]), requested=decimal(raw.quantity,3,true);
         assert(item,"Artículo fuera del catálogo.");
         assert(item.category!=="Herramienta"||Number.isInteger(requested),"Solicita herramientas por pieza.");
         const reserved=replenishment?0:Math.min(requested,qty(item.balance-item.reserved));
         await db.query("UPDATE auteco_stock_items SET reserved=reserved+$2 WHERE id=$1",[item.id,reserved]);
         lines.push({id:randomUUID(),item:item.id,name:item.name,unit:item.unit,category:item.category,requested,reserved,shortage:qty(requested-reserved),stage:reserved===requested?"existencia":"pendiente",received:0,issued:0,returned:0,history:[]});
+        if(raw.offer && requested>reserved){
+          const o=raw.offer,pack=decimal(o.pack,3,true),packs=decimal(o.packs,3,true),price=decimal(o.price,2);
+          const discount=decimal(o.discount,2),freight=decimal(o.freight,2),tax=decimal(o.tax,2),subtotal=money(price*packs),ordered=qty(packs*pack);
+          assert(ordered>0 && ordered<=100000000 && subtotal<=1000000000 && tax<=100 && discount<=subtotal && (item.category!=="Herramienta"||Number.isInteger(ordered)),"Revisa los importes y la cantidad cotizada.");
+          const base=money(subtotal-discount+freight),iva=money(base*tax/100);
+          lines.at(-1).options=[{supplier:required(o.supplier,160),pack,packs,price,discount,freight,tax,subtotal,iva,ordered,total:money(base+iva),actor:req.user.nombre,at:new Date().toISOString(),note:text(o.note||"",500)}];
+        }
       }
-      const data={fingerprint,replenishment,area,needed,taskId:b.taskId||null,unit:project?.data.unit||"Planta general",lines};
+      if(file)await db.query("INSERT INTO auteco_quote_files(request_id,name,mime,bytes) VALUES($1,$2,$3,$4)",[id,file.name,file.mime,file.bytes]);
+      const data={attachment:file?{name:file.name,mime:file.mime}:null,fingerprint,replenishment,area,needed,taskId:b.taskId||null,unit:project?.data.unit||"Planta general",lines};
       return (await db.query("UPDATE auteco_requisitions SET project_id=$2,data=$3 WHERE id=$1 RETURNING *",[id,project?.id||null,JSON.stringify(data)])).rows[0];
     });
     res.status(201).json(result);
