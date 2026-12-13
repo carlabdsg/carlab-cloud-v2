@@ -48,11 +48,11 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     const production=req.user.role==="produccion" && !req.floorSupervisor;
     assert(requester(req)||buyer(req)||production,"Acceso reservado.",403);
     const items=(await pool.query("SELECT id,name,category,unit,balance,reserved,pack,location FROM auteco_stock_items ORDER BY name")).rows;
-    const tasks=(await pool.query("SELECT r.id,r.folio,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
     if(production){
-      const requests=(await pool.query("SELECT * FROM auteco_requisitions WHERE created_by=$1 ORDER BY folio DESC",[req.user.id])).rows;
-      return res.json({items,tasks,requests});
+      const {rows}=await require("./production-day").shift(pool);
+      return res.json({items,tasks:rows.map(({id,project_id,title})=>({id,project_id,title})),requests:[]});
     }
+    const tasks=(await pool.query("SELECT r.id,r.folio,r.project_id,r.data->>'title' AS title FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id WHERE r.kind='task' AND r.retired_at IS NULL AND r.data->>'status'<>'cancelado' AND p.company='auteco' AND p.data->>'status' NOT IN ('archivado','liberado') ORDER BY r.folio")).rows;
     const legacyOrders=store(req)?(await pool.query(`SELECT r.id,r.folio,r.data->>'title' AS title,p.data->>'unit' AS unit
       FROM auteco_records r JOIN auteco_projects p ON p.id=r.project_id
       WHERE p.company='auteco' AND r.kind='material' AND r.retired_at IS NULL AND r.supervisor_signed=true
@@ -71,6 +71,10 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     assert(requester(req)||req.user.role==="produccion","Solo Producción, Almacén, Admin o Supervisor pueden solicitar.",403);
     const b=req.body, id=required(b.id,64), area=required(b.area,120), needed=date(b.needed);
     assert(needed && Array.isArray(b.lines) && b.lines.length && b.lines.length<=60,"Indica fecha y de 1 a 60 partidas.");
+    if(req.user.role==="produccion" && !req.floorSupervisor){
+      const {rows}=await require("./production-day").shift(pool);
+      assert(rows.some(t=>t.id===b.taskId && t.project_id===b.projectId),"Selecciona una actividad del turno de hoy.",403);
+    }
     const replenishment=b.purpose==="reposición";
     const file=attachment(b.attachment);
     const result=await transaction(async db=>{

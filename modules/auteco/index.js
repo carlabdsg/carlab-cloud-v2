@@ -506,6 +506,11 @@ function register(app, { pool, authRequired }) {
                 [req.user.id],
               )
             ).rowCount);
+        if(req.user.role==="produccion" && !req.floorSupervisor){
+          const permitted=req.method==="GET" && ["/bootstrap","/procurement"].includes(req.path) ||
+            req.method==="POST" && req.path==="/procurement";
+          if(!permitted)return res.status(403).json({error:"Producción tiene acceso al turno de hoy."});
+        }
         if (
           req.floorSupervisor &&
           req.method === "PATCH" &&
@@ -1056,6 +1061,10 @@ function register(app, { pool, authRequired }) {
   router.get(
     "/bootstrap",
     wrap(async (req, res) => {
+      if(req.user.role==="produccion" && !req.floorSupervisor){
+        const shift=await require("./production-day").shift(pool);
+        return res.json({user:{id:req.user.id,role:req.user.role,nombre:req.user.nombre},projects:[],shift});
+      }
       if (["compras","almacen"].includes(req.user.role)) {
         const projects=(await pool.query("SELECT id,data FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC")).rows.map(({id,data})=>({id,data:{unit:data.unit,title:data.title,status:data.status}}));
         return res.json({user:{id:req.user.id,role:req.user.role,nombre:req.user.nombre},projects,stages:STAGES});

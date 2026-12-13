@@ -202,6 +202,10 @@
     try {
       const boot = await api("/bootstrap");
       if (ticket !== S.loadId) return;
+      if(boot.user.role==="produccion" && !boot.floorSupervisor){
+        Object.assign(S,{boot,view:"floor",bundle:null,plant:null,warehouse:null,procurement:null,projectId:""});
+        releaseModel();render();return;
+      }
       if (!S.boot) {
         if (boot.user.role === "directivo") S.view = "portfolio";
         try {
@@ -288,6 +292,7 @@
   }
   function allowedView(view, boot = S.boot) {
     const role = boot?.user?.role;
+    if(role==="produccion"&&!boot.floorSupervisor)return view==="floor";
     if(role==="compras") return ["buying","orders","prices"].includes(view);
     if(role==="almacen") return view==="warehouse";
     if(["orders","prices"].includes(view)) return false;
@@ -314,7 +319,7 @@
       )
       .join(
         "",
-      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" ${u.role==="almacen"?"hidden":""} aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${["compras","almacen"].includes(u.role)?"":btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role==="almacen" ? "Almacén · AUTECO" : u.role==="compras" ? "Compras · AUTECO" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" ${u.role==="almacen"||productionDesk()?"hidden":""} aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${productionDesk()||["compras","almacen"].includes(u.role)?"":btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role==="almacen" ? "Almacén · AUTECO" : u.role==="compras" ? "Compras · AUTECO" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
     try {
@@ -517,6 +522,27 @@
     return (t.data.weekCommitments || "")
       .split(",")
       .includes(weekStart(S.weekDate || today()));
+  }
+  function shiftRows(){
+    const rows=S.boot.shift?.rows||[];
+    return S.shiftStation?rows.filter(t=>t.station===S.shiftStation):rows;
+  }
+  function shiftView(){
+    const shift=S.boot.shift||{rows:[],day:today()},stations=[...new Set(shift.rows.map(t=>t.station))];
+    if(!stations.includes(S.shiftStation))S.shiftStation="";
+    const rows=shiftRows();
+    return heading("Hoy en planta",esc(fmt(shift.day))+" · "+rows.length+" actividades",
+      rows.length?btn("Descargar plan PDF","shift-pdf","","primary"):"")+
+      field("shiftStation","Estación de trabajo",S.shiftStation,{items:[["","Todas las estaciones"],...stations]})+
+      '<div class="ticket-grid">'+rows.map(t=>'<article class="work-ticket"><header><small>'+esc(t.station+" · "+t.unit+" · HR-"+t.folio)+'</small>'+status(t.status)+'</header><h3>'+esc(t.title)+'</h3>'+line("Técnico · "+t.technician)+(t.step?line("Paso "+t.step):"")+(t.instructions?line(t.instructions):"")+(t.status==="bloqueado"?line(t.reason||"Bloqueada"):"")+
+        (!["liberado","inspeccion"].includes(t.status)?btn("Solicitar material","rq-new",'data-task="'+esc(t.id)+'"'):"")+'</article>').join("")+'</div>'+(!rows.length?line("Sin actividades programadas ni en proceso para hoy."):"");
+  }
+  function shiftPDF(){
+    const rows=shiftRows(),doc=new window.jspdf.jsPDF();
+    doc.setFontSize(16);doc.text("AUTECO | Plan del turno",14,20);
+    doc.setFontSize(10);doc.text(S.boot.shift.day+" · "+(S.shiftStation||"Todas las estaciones"),14,29,{maxWidth:180});
+    doc.autoTable({startY:40,head:[["Estación","Unidad / HR","Paso","Actividad","Técnico","Estado"]],body:rows.map(t=>[t.station,t.unit+" / "+t.folio,t.step||"—",t.title,t.technician,labels[t.status]||t.status])});
+    doc.save("AUTECO_Plan_"+S.boot.shift.day+"_"+(S.shiftStation||"Planta").replace(/[^a-z0-9áéíóúñ -]/gi,"")+".pdf");
   }
   function productionBar(){
     return '<nav class="wh-launch" aria-label="Panel de producción">'+btn("Hoy en planta","floor-filter",'data-filter="today"')+btn("Semana de trabajo","floor-filter",'data-filter="week"')+btn("Solicitar material","rq-new","","primary")+btn("Mis solicitudes","production-requests")+'</nav>';
@@ -1342,9 +1368,11 @@
     if(action==="add"){document.querySelector("#rqRows").insertAdjacentHTML("beforeend",row());return;}
     if(action==="drop"){if(document.querySelectorAll("[data-rq-row]").length>1)b.closest("[data-rq-row]").remove();return;}
     if(action==="new"){
+      const shiftTask=productionDesk()?S.boot.shift.rows.find(t=>t.id===b.dataset.task):null;
+      if(productionDesk()&&!shiftTask)throw Error("Selecciona una actividad de hoy.");
       const key=crypto.randomUUID();
       const pending=ctx.requests.flatMap(r=>r.data.lines.filter(l=>["pendiente","autorizada","pedida","parcial"].includes(l.stage)).map(l=>"RQ-"+r.folio+" · "+l.name+" · "+r.data.unit+" · "+rqStages[l.stage]+(l.promised?" · "+fmt(l.promised):"")));
-      plantForm("Nueva requisición",field("purpose","Destino del material","actividad",{items:[["actividad","Reservar para uso en planta"],["reposición","Reponer existencias de almacén"]]})+field("projectId","Unidad",S.projectId||"",{items:[["","Planta general"],...S.boot.projects.filter(p=>!["archivado","liberado"].includes(p.data.status)).map(p=>[p.id,p.data.unit])]})+
+      plantForm("Nueva requisición",field("purpose","Destino del material","actividad",{items:[["actividad","Reservar para uso en planta"],["reposición","Reponer existencias de almacén"]]})+field("projectId","Unidad",S.projectId||"",{items:[...(shiftTask?[[shiftTask.project_id,shiftTask.unit]]:[["","Planta general"]]),...S.boot.projects.filter(p=>!["archivado","liberado"].includes(p.data.status)).map(p=>[p.id,p.data.unit])]})+
         field("taskId","Hoja de ruta","",{items:[["","Sin hoja de ruta"],...ctx.tasks.map(t=>[t.id,(S.boot.projects.find(p=>p.id===t.project_id)?.data.unit||"")+" · "+t.title])]})+
         field("area","Área de destino","",{required:true})+field("needed","Fecha requerida",today(),{type:"date",required:true})+
         '<details><summary>Requisiciones y pedidos abiertos · '+pending.length+'</summary>'+pending.map(line).join("")+'</details><div class="field full" id="rqRows">'+row()+'</div>' +btn("Agregar partida","rq-add")+
@@ -1372,8 +1400,9 @@
         const custom=event.target.closest("[data-rq-row]").querySelector("[data-rq-custom]");
         custom.hidden=custom.disabled=event.target.value!=="NEW";
       });
-      const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value).map(t=>[t.id,t.title])],"");};
+      const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value && (!shiftTask||t.id===shiftTask.id)).map(t=>[t.id,t.title])],"");};
       unit.addEventListener("change",refreshTasks);refreshTasks();
+      if(shiftTask){task.value=shiftTask.id;form.elements.area.value=shiftTask.station;}
       if(b.dataset.task){const r=find(b.dataset.task);if(r){task.value=r.id;form.elements.area.value=r.data.station||stageName(r.data.stage);}}
       if(b.dataset.item)form.querySelector('[name="item"]').value=b.dataset.item;
       return;
@@ -3303,6 +3332,7 @@
     if(type==="entrada"){const f=$("#editForm");f.elements.stockPacks.oninput=e=>{if(e.target.value!=="")f.elements.quantity.value=Number((Number(e.target.value)*Number(item.pack||1)).toFixed(3));};}
   }
   function view() {
+    if(productionDesk())return shiftView();
     if(S.procurement && ["buying","warehouse","orders","prices"].includes(S.view)){
       const main=procurementView();
       if(S.view==="warehouse"){
@@ -4334,6 +4364,7 @@
           fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
         return;
       }
+      if(a==="shift-pdf"){shiftPDF();return;}
       if(a==="production-requests"){await productionRequests();return;}
       if(a.startsWith("wh-")){await whAction(a.slice(3),b);return;}
       if(a.startsWith("rq-")){await procurementAction(a.slice(3),b);return;}
@@ -4503,6 +4534,7 @@
         S.floorFilter = "week";
         render();
       }
+      if(e.target.name==="shiftStation" && productionDesk()){S.shiftStation=e.target.value;render();return;}
       if (e.target.id === "projectSelect") {
         S.modelId = "";
         await load(e.target.value);
@@ -4599,7 +4631,7 @@
     document.addEventListener("visibilitychange", syncShift);
   }
   window.setInterval?.(()=>{
-    if(S.boot && !document.hidden)stockNews().catch(()=>{});
+    if(S.boot && !productionDesk() && !document.hidden)stockNews().catch(()=>{});
   },60000);
   load().catch((error) => {
     if (error.message === "Acceso QR") return;
