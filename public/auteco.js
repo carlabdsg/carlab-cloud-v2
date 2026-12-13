@@ -427,6 +427,7 @@
       "Sin asignar"
     );
   }
+  const productionDesk=()=>S.boot?.user.role==="produccion" && !S.boot.floorSupervisor;
   function isTechnician() {
     return S.boot?.user?.role === "tecnico";
   }
@@ -478,6 +479,19 @@
       if (isTechnician())
         actions.push(btn("＋ Foto", "floor-photo", idAttr, "small"));
     }
+    let readiness="";
+    if(productionDesk()){
+      const supplies=(task.supplies||[]).filter(l=>!["retirada","rechazada"].includes(l.stage));
+      const needs=supplies.map(l=>{
+        const missing=Math.max(0,Number((l.requested-l.issued-l.reserved).toFixed(3)));
+        return "RQ-"+l.folio+" · "+l.name+" · "+(missing?"faltan "+missing+" "+l.unit:"cantidad cubierta")+(l.promised?" · entrega "+fmt(l.promised):"");
+      });
+      const dependencies=(d.dependencies||[]).filter(id=>find(id)?.data.status!=="liberado");
+      readiness='<section class="production-ready"><strong>¿Podemos empezar?</strong>'+
+        line(waiting?"Espera el paso "+task.waitingForStep:dependencies.length?"Actividades previas pendientes: "+dependencies.length:"Secuencia sin pendientes")+
+        line("Técnico · "+assignedName(task))+(needs.length?needs.map(line).join(""):line("Sin requisiciones vinculadas"))+'</section>';
+      if(open)actions.push(btn("Solicitar para esta hoja","rq-new",'data-task="'+esc(task.id)+'"',"small"),btn("Adjuntar evidencia","floor-photo",idAttr,"small"));
+    }
     actions.push(
       btn(
         isTechnician() ? "Ver instrucción" : "Abrir hoja",
@@ -497,12 +511,20 @@
       actions.push(btn("Registrar insumo utilizado","route-usage",idAttr,"small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
-    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">Espera la liberación del paso ' + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">Espera la liberación del paso ' + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${readiness}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
   }
   function isCommitted(t) {
     return (t.data.weekCommitments || "")
       .split(",")
       .includes(weekStart(S.weekDate || today()));
+  }
+  function productionBar(){
+    return '<nav class="wh-launch" aria-label="Panel de producción">'+btn("Hoy en planta","floor-filter",'data-filter="today"')+btn("Semana de trabajo","floor-filter",'data-filter="week"')+btn("Solicitar material","rq-new","","primary")+btn("Mis solicitudes","production-requests")+'</nav>';
+  }
+  async function productionRequests(){
+    const ctx=await api("/procurement");
+    const cards=ctx.requests.map(r=>'<article class="work-ticket"><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small><h3>'+esc(r.data.area)+'</h3>'+r.data.lines.map(l=>line(l.name+" · "+(rqStages[l.stage]||l.stage))+line("Pedido a planta "+l.requested+" · Reservado "+l.reserved+" · Faltante inicial "+l.shortage+" · Recibido "+l.received+" · Surtido "+l.issued+" "+l.unit)+(l.promised?line("Entrega prometida "+fmt(l.promised)):"")).join("")+'</article>').join("");
+    dialog("Mis solicitudes",'<div class="ticket-grid">'+cards+'</div>'+(cards?"":line("Todavía no has enviado requisiciones."))+btn("Solicitar material","rq-new","","primary"));
   }
   function floorView() {
     const all = filteredTasks(),
@@ -513,7 +535,13 @@
       due = active.filter((r) => (r.data.start || r.data.end || now) <= now),
       blocked = active.filter((r) => r.data.status === "bloqueado"),
       review = active.filter((r) => r.data.status === "inspeccion"),
-      weekly = all.filter(isCommitted);
+      weekly = all.filter(t=>{
+        if(isCommitted(t))return true;
+        if(!productionDesk()||t.data.status==="cancelado")return false;
+        const start=weekStart(S.weekDate||today()),end=new Date(start+"T12:00:00Z");end.setUTCDate(end.getUTCDate()+4);
+        const first=t.data.start||t.data.end,last=t.data.end||t.data.start;
+        return first && first<=end.toISOString().slice(0,10) && last>=start;
+      });
     const sets = { today: due, blocked, review, week: weekly, all };
     const filter = S.floorFilter || "today",
       chosen = sets[filter] || due;
@@ -521,13 +549,13 @@
       ["today", "Hoy", due],
       ["blocked", "Bloqueos", blocked],
       ["review", "En calidad", review],
-      ["week", "Compromiso semanal", weekly],
+      ["week", productionDesk()?"Hojas de la semana":"Compromiso semanal", weekly],
       ["all", "Todas", all],
     ];
     const released = weekly.filter((t) => t.data.status === "liberado").length;
     const unit = data();
     return (
-      heading(
+      (productionDesk()?productionBar():"")+heading(
         isTechnician() ? "Mi jornada" : "Hoy en planta",
         unit.title
           ? esc(unit.unit) + " · " + esc(unit.title)
@@ -642,18 +670,18 @@
               r.data.blockOwner || "Producción",
               { full: true },
             )) +
-        '<details class="field full"><summary>Solicitar material para resolverlo</summary>' +
+        (productionDesk()?field("linkedRQ","Requisición relacionada","",{items:[["","Sin vincular"],...[...new Set((r.supplies||[]).filter(l=>l.stage!=="retirada").map(l=>l.folio))].map(f=>[String(f),"RQ-"+f])]})+photoInputs():'<details class="field full"><summary>Solicitar material para resolverlo</summary>' +
         field("supply", "Material necesario", "") +
         field("quantity", "Cantidad", 1, { type: "number", min: 0.01 }) +
         field("unit", "Unidad de medida", "pieza") +
-        "</details>";
+        "</details>");
       dialog("Reportar bloqueo", formWrap(fields), async (fd) => {
         const changes = {
           status: "bloqueado",
-          blockReason: fd.get("reason"),
+          blockReason: fd.get("reason")+(fd.get("linkedRQ")?" · RQ-"+fd.get("linkedRQ"):""),
           ...(isTechnician() ? {} : { blockOwner: fd.get("owner") }),
         };
-        const supply = fd.get("supply").trim()
+        const supply = (fd.get("supply")||"").trim()
           ? {
               title: fd.get("supply"),
               quantity: fd.get("quantity"),
@@ -664,6 +692,8 @@
           method: "PATCH",
           body: { version: r.version, data: changes, supply },
         });
+        const photo=[fd.get("cameraPhoto"),fd.get("galleryPhoto")].find(f=>f?.size);
+        if(photo){try{await uploadFile(photo,"evidence",photo.name,"Bloqueo",r.id,"production-task");}catch{window.alert("Bloqueo guardado. La foto no se cargó. Usa Adjuntar evidencia para reintentar.");}}
       });
       return;
     }
@@ -675,7 +705,7 @@
         ),
         async (fd) => {
           const file = fd.get("photo");
-          await uploadFile(file, "evidence", file.name, "", r.id);
+          await uploadFile(file, "evidence", file.name, "", r.id,productionDesk()?"production-task":undefined);
         },
       );
       return;
@@ -1061,7 +1091,7 @@
       }).join("")+'</div>'+(!rows.length?line(orders?"Sin solicitudes autorizadas para esta unidad.":"Todavía no hay precios registrados para esta unidad."):"");
   }
   const rqRole=()=>S.boot.user.role;
-  const rqCanRequest=()=>["almacen","admin"].includes(rqRole())||S.boot.floorSupervisor;
+  const rqCanRequest=()=>["almacen","admin","produccion"].includes(rqRole())||S.boot.floorSupervisor;
   const rqStages={pendiente:"Por autorizar",autorizada:"Autorizada por pedir",pedida:"Pedido abierto",parcial:"Entrega parcial",recibida:"Recepción completa",existencia:"Cubierta en almacén","aclaración":"Requiere aclaración",rechazada:"Compra rechazada",retirada:"Partida retirada"};
   const rqActions={amend:"Corrigió cantidad",withdraw:"Retiró partida",offer:"Cotizó",authorize:"Autorizó",order:"Registró pedido",receive:"Recibió",issue:"Surtió",return:"Registró devolución",reject:"Rechazó",clarify:"Pidió aclaración",resubmit:"Respondió aclaración"};
   const qrAttr=(kind,id)=>'data-kind="'+esc(kind)+'" data-id="'+esc(id)+'"';
@@ -1252,7 +1282,7 @@
         buttons.push(button(q?"Revisar autorización":l.options?.length?"Revisar y autorizar cotización":"Cotizar y autorizar","authorize"),button("Pedir aclaración","clarify"),button("Rechazar compra","reject"));
       }
       if(buyer && l.stage==="autorizada")buttons.push(button("Registrar pedido","order"));
-      if(q && (buyer || rqCanRequest()))buttons.push(button("Imprimir orden","print"),button("Descargar PDF","pdf"));
+      if(q && (buyer || rqCanRequest()) && !productionDesk())buttons.push(button("Imprimir orden","print"),button("Descargar PDF","pdf"));
       if(r.data.photo)buttons.push(photoButton(r.data.photo,"Foto de solicitud"));
       if(r.data.attachment)buttons.push(button("Descargar cotización","attachment"));
       if(rqCanRequest() && l.stage==="aclaración")buttons.push(button("Responder aclaración","resubmit"));
@@ -1299,7 +1329,7 @@
   }
   async function procurementAction(action,b){
     if(action==="filter"){S.rqFilter={view:S.view,key:b.dataset.key};render();return;}
-    const ctx=S.procurement||(S.procurement=await api("/procurement"));
+    const ctx=productionDesk()?(action==="new"?(S.productionForm=await api("/procurement")):S.productionForm):S.procurement||(S.procurement=await api("/procurement"));
     const stockOptions=[["","Selecciona artículo"],...ctx.items.map(i=>[i.id,i.category+" · "+i.name+" · "+i.unit+" · disponibles "+Number((i.balance-i.reserved).toFixed(3))])];
     const row=()=>'<section class="rq-entry" data-rq-row><div class="rq-entry-head"><strong>Partida</strong>'+btn("Quitar","rq-drop","","small")+'</div>'+
       field("item","Artículo del almacén","",{items:[...stockOptions.slice(0,1),["NEW","＋ Artículo fuera de catálogo"],...stockOptions.slice(1)],required:true})+
@@ -1344,6 +1374,7 @@
       });
       const refreshTasks=()=>{task.innerHTML=options([["","Sin hoja de ruta"],...ctx.tasks.filter(t=>t.project_id===unit.value).map(t=>[t.id,t.title])],"");};
       unit.addEventListener("change",refreshTasks);refreshTasks();
+      if(b.dataset.task){const r=find(b.dataset.task);if(r){task.value=r.id;form.elements.area.value=r.data.station||stageName(r.data.stage);}}
       if(b.dataset.item)form.querySelector('[name="item"]').value=b.dataset.item;
       return;
     }
@@ -3294,6 +3325,7 @@
         "Tus trabajos aparecerán aquí cuando Producción asigne una tarea a tu cuenta.",
       );
     if (S.view === "floor" && S.bundle) return floorView();
+    if(S.view==="floor"&&productionDesk())return productionBar()+line("Sin unidades registradas.");
     if (S.view === "plant" && S.bundle && !isTechnician()) return plantView();
     if (S.view === "projects") return projects();
     if (!S.bundle) return projects();
@@ -4302,6 +4334,7 @@
           fd=>api("/warehouse/moves",{method:"POST",body:{id,item:fd.get("item"),quantity:fd.get("quantity"),type:"salida",routeId:task.id,note:"Consumo en hoja de ruta"}}),"Registrar consumo",true);
         return;
       }
+      if(a==="production-requests"){await productionRequests();return;}
       if(a.startsWith("wh-")){await whAction(a.slice(3),b);return;}
       if(a.startsWith("rq-")){await procurementAction(a.slice(3),b);return;}
       if(a==="buy-edit" || a==="buy-remove"){

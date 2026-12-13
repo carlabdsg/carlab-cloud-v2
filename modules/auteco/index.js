@@ -1223,7 +1223,7 @@ function register(app, { pool, authRequired }) {
         const task=tasksById.get(row.data.taskId);
         if(!task)continue;
         task.supplies=task.supplies||[];
-        for(const l of row.data.lines)task.supplies.push({folio:row.folio,name:l.name,unit:l.unit,requested:l.requested,reserved:l.reserved,received:l.received,issued:l.issued,returned:l.returned,stage:l.stage,category:l.category});
+        for(const l of row.data.lines)task.supplies.push({folio:row.folio,promised:l.promised||null,name:l.name,unit:l.unit,requested:l.requested,reserved:l.reserved,received:l.received,issued:l.issued,returned:l.returned,stage:l.stage,category:l.category});
       }
       const sequence = stationSequence(
         project,
@@ -1789,14 +1789,15 @@ function register(app, { pool, authRequired }) {
         let photoTask;
         const revisionPhoto =
           req.body.purpose === "revision" && kind === "evidence";
-        if (restricted(req)) {
+        const productionPhoto=req.user.role==="produccion" && kind==="evidence" && req.body.purpose==="production-task";
+        if (restricted(req)||productionPhoto) {
           photoTask = (
             await db.query(
               "SELECT * FROM auteco_records WHERE project_id=$1 AND id=$2",
               [p.id, req.body.taskId || ""],
             )
           ).rows[0];
-          assert(mine(photoTask, req), "Actividad no asignada.", 403);
+          assert(productionPhoto ? photoTask?.kind==="task" && !photoTask.retired_at : mine(photoTask, req), "Actividad no disponible.", 403);
           assert(
             (revisionPhoto && photoTask.data.status !== "cancelado") ||
               !["cancelado", "liberado", "inspeccion"].includes(

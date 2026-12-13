@@ -1806,3 +1806,5 @@ body.modal-open {
 .wh-choices{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin-top:12px}.wh-choices button{text-align:left;padding:12px}.wh-choices small{display:block;color:#53675e}
 .wh-reader video,.wh-picture{width:100%;max-height:48vh;object-fit:contain;background:#172824;border-radius:12px}.wh-record{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.wh-record>p,.wh-record>section{width:100%}
 .wh-photo{grid-column:1/-1;border:1px solid #d7e1dc;border-radius:12px;padding:12px;display:flex;gap:12px;flex-wrap:wrap}.wh-photo label{flex:1 1 160px;min-width:0}.wh-photo input{max-width:100%}.wh-photo img{width:100%;max-height:160px;object-fit:contain}
+
+.production-ready{background:#f3f7f5;border-left:3px solid #849d90;border-radius:8px;padding:10px 14px;margin:10px 0}.production-ready p{margin:4px 0;font-size:.86rem}
