@@ -1099,7 +1099,7 @@
   function requestControls(r){
     if(!openUnit() || !canManageRequest()) return "";
     const attr='data-id="'+esc(r.id)+'"';
-    return btn("Editar solicitud","buy-edit",attr,"small")+btn("Eliminar solicitud","buy-remove",attr,"small");
+    return btn("Editar solicitud","buy-edit",attr,"small")+(S.boot.user.role==="admin"?btn("Eliminar solicitud","buy-remove",attr,"small"):"");
   }
   const mxn=value=>Number(value).toLocaleString("es-MX",{style:"currency",currency:"MXN"});
   function quoteText(d){
@@ -1299,6 +1299,7 @@
     const head=shortcuts+heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",(rqCanRequest()?btn("Nueva requisición","rq-new","","primary"):"")+(warehouse&&rqCanRequest()?btn("Alta de artículo","stock-new"):""));
     if(filter==="low" && warehouse)return head+toolbar+(low.map(i=>line(i.name+" · Disponible "+(i.balance-i.reserved)+" "+i.unit+" · "+needText(i))).join("")||line("Sin artículos bajo mínimo."));
     const directCards=warehouse&&filter==="loans"?looseLoans.map(t=>btn("H-"+esc(t.number)+" · "+esc(t.holder),"wh-open",qrAttr("tool",t.id))).join(""):"";
+    const displayedRequests=new Set();
     const cards=directCards+entries.filter(({l})=>prices?!!l.quote:!active||active[2](l)).map(({r,l})=>{
       const attr='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"',button=(name,action)=>btn(name,"rq-"+action,attr,"small");
       const q=l.quote,buttons=[];
@@ -1316,6 +1317,10 @@
         if(["pedida","parcial"].includes(l.stage))buttons.push(btn("Recibir completo","rq-receive",attr+' data-full="1"',"primary"),button("Recepción parcial o daño","receive"));
         if(l.reserved>0)buttons.push(button(l.category==="Herramienta"?"Entregar en préstamo":"Surtir a planta","issue"));
         if(l.issued>l.returned)buttons.push(button("Registrar devolución","return"));
+      }
+      if(S.boot.user.role==="admin" && !displayedRequests.has(r.id)){
+        buttons.push(button("Eliminar requisición RQ-"+r.folio,"remove"));
+        displayedRequests.add(r.id);
       }
       return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+'</header><h3>'+esc(l.name)+'</h3>'+
         (urgent(l)?line("Entrega atrasada · "+fmt(l.promised)):"")+
@@ -1409,6 +1414,14 @@
     }
     const r=ctx.requests.find(r=>r.id===b.dataset.rq),l=r?.data.lines.find(l=>l.id===b.dataset.line);
     if(!l)return;
+    if(action==="remove"){
+      if(S.boot.user.role!=="admin")return;
+      plantForm("Eliminar requisición RQ-"+r.folio,line(r.data.unit+" · "+r.data.area)+
+        line("Se eliminará el folio completo con "+r.data.lines.length+" partida(s). Las reservas pendientes quedarán disponibles en almacén.")+
+        r.data.lines.map(item=>line(item.name+" · "+item.requested+" "+item.unit)).join(""),
+        ()=>api("/procurement/"+encodeURIComponent(r.id)+"/remove",{method:"POST",body:{version:r.version}}),"Confirmar eliminación",true);
+      return;
+    }
     if(action==="pdf"||action==="print"){
       const tab=action==="print"?window.open("about:blank","_blank"):null;
       if(tab)tab.opener=null;

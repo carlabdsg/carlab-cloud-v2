@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS auteco_requisitions(
  project_id TEXT REFERENCES auteco_projects, created_by TEXT NOT NULL, requester TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), data JSONB NOT NULL
  );
+ALTER TABLE auteco_requisitions ADD COLUMN IF NOT EXISTS retired_at TIMESTAMPTZ;
+ALTER TABLE auteco_requisitions ADD COLUMN IF NOT EXISTS retired_by TEXT;
 CREATE TABLE IF NOT EXISTS auteco_quote_files(
  request_id TEXT PRIMARY KEY REFERENCES auteco_requisitions(id), name TEXT NOT NULL, mime TEXT NOT NULL, bytes BYTEA NOT NULL
 );
@@ -39,11 +41,11 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
   }
   router.get("/procurement/:id/attachment",wrap(async(req,res)=>{
     assert(buyer(req)||requester(req),"Acceso reservado.",403);
-    const f=(await pool.query("SELECT * FROM auteco_quote_files WHERE request_id=$1",[req.params.id])).rows[0];
+    const f=(await pool.query("SELECT f.* FROM auteco_quote_files f JOIN auteco_requisitions r ON r.id=f.request_id WHERE r.id=$1 AND r.retired_at IS NULL",[req.params.id])).rows[0];
     assert(f,"Sin cotización adjunta.",404);
     res.set("X-Content-Type-Options","nosniff").type(f.mime).attachment(f.name).type(f.mime).send(Buffer.from(f.bytes));
   }));
-  const snapshot=async db=>(await db.query("SELECT * FROM auteco_requisitions ORDER BY folio DESC")).rows;
+  const snapshot=async db=>(await db.query("SELECT * FROM auteco_requisitions WHERE retired_at IS NULL ORDER BY folio DESC")).rows;
   router.get("/procurement",wrap(async(req,res)=>{
     const production=req.user.role==="produccion" && !req.floorSupervisor;
     assert(requester(req)||buyer(req)||production,"Acceso reservado.",403);
@@ -63,8 +65,9 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
   }));
   router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
     assert(buyer(req)||requester(req),"Acceso reservado a Compras, Almacén, Admin y Supervisor.",403);
-    const row=(await pool.query("SELECT * FROM auteco_requisitions WHERE id=$1",[req.params.id])).rows[0];
-    assert(row && row.data.lines.some(l=>l.quote),"Sin partidas autorizadas.",409);
+    const row=(await pool.query("SELECT * FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL",[req.params.id])).rows[0];
+    assert(row,"Requisición inexistente.",404);
+    assert(row.data.lines.some(l=>l.quote),"Sin partidas autorizadas.",409);
     res.json(row);
   }));
   router.post("/procurement",wrap(async(req,res)=>{
@@ -82,6 +85,7 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
       const inserted=await db.query("INSERT INTO auteco_requisitions(id,created_by,requester,data) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id",[id,req.user.id,req.user.nombre,JSON.stringify({fingerprint})]);
       if(!inserted.rowCount){
         const prior=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1",[id])).rows[0];
+        assert(!prior.retired_at,"La requisición ya fue eliminada.",409);
         assert(prior.created_by===req.user.id && prior.data.fingerprint===fingerprint,"Referencia de requisición ya utilizada.",409);
         return prior;
       }
@@ -125,12 +129,29 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     });
     res.status(201).json(result);
   }));
+  router.post("/procurement/:id/remove",wrap(async(req,res)=>{
+    assert(req.user.role==="admin","Solo Admin puede eliminar requisiciones.",403);
+    res.json(await transaction(async db=>{
+      const row=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL FOR UPDATE",[req.params.id])).rows[0];
+      assert(row,"Requisición inexistente.",404);
+      assert(row.version===req.body.version,"La requisición cambió. Actualiza antes de eliminarla.",409);
+      assert(!row.data.lines.some(l=>l.category==="Herramienta" && l.issued>(l.returned||0)),
+        "Registra primero la devolución de las herramientas prestadas.",409);
+      const reservations=row.data.lines.filter(l=>l.reserved>0).sort((a,b)=>a.item.localeCompare(b.item));
+      for(const line of reservations){
+        const updated=await db.query("UPDATE auteco_stock_items SET reserved=reserved-$2 WHERE id=$1 AND reserved>=$2 RETURNING id",[line.item,line.reserved]);
+        assert(updated.rowCount,"La reserva cambió. Revisa el inventario antes de continuar.",409);
+      }
+      await db.query("UPDATE auteco_requisitions SET retired_at=now(),retired_by=$2,version=version+1 WHERE id=$1",[row.id,req.user.id]);
+      return {id:row.id};
+    }));
+  }));
   router.post("/procurement/:id/action",wrap(async(req,res)=>{
     const b=req.body,action=b.action;
     const physical=["receive","issue","return"].includes(action);
     assert(physical?store(req):["amend","withdraw"].includes(action)?(req.user.role==="admin"||req.floorSupervisor):action==="resubmit"?requester(req):buyer(req),"Tu rol no puede realizar esta operación.",403);
     res.json(await transaction(async db=>{
-      const row=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+      const row=(await db.query("SELECT * FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL FOR UPDATE",[req.params.id])).rows[0];
       assert(row,"Requisición inexistente.",404);
       assert(row.version===b.version,"La requisición cambió. Actualiza antes de continuar.",409);
       const l=row.data.lines.find(line=>line.id===b.line);

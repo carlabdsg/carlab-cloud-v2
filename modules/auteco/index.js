@@ -1226,7 +1226,7 @@ function register(app, { pool, authRequired }) {
     wrap(async (req, res) => {
       const project = await getProject(pool, req.params.id);
       const records = await getRecords(pool, project.id);
-      const supplyRows=(await pool.query("SELECT folio,data FROM auteco_requisitions WHERE project_id=$1 AND data->>'taskId' IS NOT NULL ORDER BY folio",[project.id])).rows;
+      const supplyRows=(await pool.query("SELECT folio,data FROM auteco_requisitions WHERE project_id=$1 AND retired_at IS NULL AND data->>'taskId' IS NOT NULL ORDER BY folio",[project.id])).rows;
       const tasksById=new Map(records.filter(r=>r.kind==="task").map(r=>[r.id,r]));
       for(const row of supplyRows){
         const task=tasksById.get(row.data.taskId);
@@ -1643,7 +1643,7 @@ function register(app, { pool, authRequired }) {
     res.json(await saveRecord(req,false));
   }));
   router.post("/purchases/:id/remove",wrap(async(req,res)=>{
-    assert(canManageRequest(req),"Solo Admin o Supervisión pueden eliminar la solicitud.",403);
+    assert(req.user.role==="admin","Solo Admin puede eliminar la solicitud.",403);
     res.json(await transaction(async db=>{
       const entry=await db.query("SELECT project_id FROM auteco_records WHERE id=$1 AND kind='material'",[req.params.id]);
       assert(entry.rowCount,"Solicitud no encontrada.",404);
