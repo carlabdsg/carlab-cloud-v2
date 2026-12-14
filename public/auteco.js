@@ -549,7 +549,7 @@
   }
   async function productionRequests(){
     const requests=await api("/procurement/mine");
-    const cards=requests.map(r=>'<article class="work-ticket"><small>RQ-'+esc(r.folio)+' · '+esc(r.unit)+'</small><h3>'+esc(r.area)+'</h3>'+btn("Descargar orden PDF","rq-pdf",'data-rq="'+esc(r.id)+'"',"primary")+'</article>').join("");
+    const cards=requests.map(r=>'<article class="work-ticket"><small>RQ-'+esc(r.folio)+' · '+esc(r.unit)+'</small><h3>'+esc(r.area)+'</h3>'+(r.fulfillment?line(r.fulfillment):'')+btn("Descargar orden PDF","rq-pdf",'data-rq="'+esc(r.id)+'"',"primary")+'</article>').join("");
     dialog("Mis requisiciones",'<div class="ticket-grid">'+cards+'</div>'+(cards?"":line("Todavía no has enviado requisiciones.")));
 
   }
@@ -1231,7 +1231,7 @@
     let printed=false;
     for(const {r,l} of entries){
       const data='data-rq="'+esc(r.id)+'" data-line="'+esc(l.id)+'"'+(t?' data-tag="'+esc(t.id)+'"':"");
-      content+='<section class="rq-entry">'+line("RQ-"+r.folio+" · "+l.name+" · "+(rqStages[l.stage]||l.stage))+line("Reservado "+l.reserved+" · Surtido "+l.issued+" · "+l.unit);
+      content+='<section class="rq-entry">'+line("RQ-"+r.folio+" · "+l.name+" · "+(rqStages[l.stage]||l.stage))+(r.fulfillment?line(r.fulfillment):"")+line("Reservado "+l.reserved+" · Surtido "+l.issued+" · "+l.unit);
       if(l.promised && l.quote && l.received<l.quote.ordered)content+=line("Pendiente del proveedor: "+Number((l.quote.ordered-l.received).toFixed(3))+" "+l.unit+" · Entrega "+fmt(l.promised));
       if(isStore){
         if(l.reserved>0 && !t?.holder)content+=btn("Surtir a planta","rq-issue",data,"primary");
@@ -1292,12 +1292,28 @@
     const low=(S.warehouse?.items||[]).filter(i=>restock(i).needed);
     const headingText=warehouse?"Almacén de planta":prices?"Proveedores y precios":S.view==="orders"?"Pedidos y entregas":"Requisiciones de planta";
     const looseLoans=(S.procurement.tags||[]).filter(t=>t.holder&&!t.request_id);
+    const supplied=S.procurement.requests.filter(r=>r.fulfillment==="Surtida a planta");
+    const suppliedButton=!prices?btn("Órdenes surtidas · "+supplied.length,"rq-filter",'data-key="supplied" aria-pressed="'+(filter==="supplied")+'"',filter==="supplied"?"primary":""):"";
+    const closed=S.procurement.requests.filter(r=>r.fulfillment==="Cerrada · recibida en almacén");
+    const closedButton=btn("Reposiciones cerradas · "+closed.length,"rq-filter",'data-key="closed" aria-pressed="'+(filter==="closed")+'"',filter==="closed"?"primary":"");
     const toolbar=prices?"":'<div class="toolbar">'+btn("Todas · "+entries.length,"rq-filter",'data-key="all" aria-pressed="'+(filter==="all")+'"')+
-      lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length+(key==="loans"?looseLoans.length:0)),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
+      suppliedButton+closedButton+lanes.map(([key,label,match])=>btn(label+" · "+(key==="low"?low.length:entries.filter(e=>match(e.l)).length+(key==="loans"?looseLoans.length:0)),"rq-filter",'data-key="'+key+'" aria-pressed="'+(filter===key)+'"',filter===key?"primary":"")).join("")+'</div>';
     const urgent=l=>l.promised && l.promised<today() && ["parcial","pedida"].includes(l.stage);
     const shortcuts='<div class="wh-launch">'+btn("Escanear QR","wh-scan","","primary")+btn("Buscar artículo, herramienta o folio","wh-search")+
       (warehouse?btn("Recibir pedido","rq-filter",'data-key="incoming"')+btn("Surtir a planta","rq-filter",'data-key="supply"')+btn("Préstamos y devoluciones","wh-tools")+btn("Imprimir etiquetas","wh-sheet"):"")+'</div>';
     const head=shortcuts+heading(headingText,prices?"Cotizaciones autorizadas en MXN por artículo y presentación.":"Requisiciones de todas las unidades.",(rqCanRequest()?btn("Nueva requisición","rq-new","","primary"):"")+(warehouse&&rqCanRequest()?btn("Alta de artículo","stock-new"):""));
+    if(!prices && ["supplied","closed"].includes(filter)){
+      const replenished=filter==="closed";
+      const cards=(replenished?closed:supplied).map(r=>{
+        const deliveries=r.data.lines.flatMap(l=>(l.history||[]).filter(e=>e.action===(replenished?"receive":"issue"))).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+        const last=deliveries[0],attr='data-rq="'+esc(r.id)+'"';
+        return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(r.fulfillment)+'</header><h3>'+esc(r.data.area)+'</h3>'+
+          (last?line((replenished?"Última recepción · ":"Último surtido · ")+purchaseStamp(last.at)+" · "+last.actor):"")+
+          r.data.lines.filter(l=>l.stage!=="retirada").map(l=>line(l.name+" · "+(replenished?l.received:l.issued)+" de "+(replenished?l.quote?.ordered??l.requested:l.requested)+" "+l.unit)).join("")+
+          '<footer>'+btn("Ver detalle","wh-open",qrAttr("order",r.id))+btn("Imprimir orden","rq-print",attr)+btn("Descargar orden PDF","rq-pdf",attr)+'</footer></article>';
+      }).join("");
+      return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line(replenished?"Aún no hay reposiciones cerradas.":"Aún no hay órdenes surtidas por completo a planta."):"");
+    }
     if(filter==="low" && warehouse)return head+toolbar+(low.map(i=>line(i.name+" · Disponible "+(i.balance-i.reserved)+" "+i.unit+" · "+needText(i))).join("")||line("Sin artículos bajo mínimo."));
     const directCards=warehouse&&filter==="loans"?looseLoans.map(t=>btn("H-"+esc(t.number)+" · "+esc(t.holder),"wh-open",qrAttr("tool",t.id))).join(""):"";
     const displayedRequests=new Set();
@@ -1323,7 +1339,7 @@
         buttons.push(button("Eliminar requisición RQ-"+r.folio,"remove"));
       }
       displayedRequests.add(r.id);
-      return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+'</header><h3>'+esc(l.name)+'</h3>'+
+      return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+(r.fulfillment?status(r.fulfillment):'')+'</header><h3>'+esc(l.name)+'</h3>'+
         (urgent(l)?line("Entrega atrasada · "+fmt(l.promised)):"")+
         line((r.data.replenishment?"Reposición · ":"")+r.data.area+" · Requerido "+fmt(r.data.needed))+
         line("Solicitado "+l.requested+" "+l.unit+" · Reservado "+l.reserved+" · Faltante inicial "+l.shortage)+
@@ -1349,6 +1365,7 @@
     if(r.id)drawLabel(doc,"order",r.id,173,6,32);
     doc.setFontSize(18);doc.text("AUTECO | Orden de compra",14,17);
     doc.setFontSize(11);doc.text(state,14,26);
+    if(r.fulfillment)doc.text(r.fulfillment,14,33);
     doc.autoTable({startY:40,body:[["Requisición","RQ-"+r.folio,r.data.unit],["Área",r.data.area,"Requerida "+fmt(r.data.needed)],["Solicitó",r.requester,purchaseStamp(r.created_at)]]});
     doc.autoTable({head:[["Artículo","Solicitado","Estado de la partida"]],body:lines.map(l=>[l.name,l.requested+" "+l.unit,l.quote?"Autorizada":l.stage==="pendiente"?"Pendiente de autorización":rqStages[l.stage]||l.stage])});
     if(approved.length){

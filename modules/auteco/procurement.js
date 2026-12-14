@@ -14,6 +14,13 @@ CREATE TABLE IF NOT EXISTS auteco_quote_files(
  request_id TEXT PRIMARY KEY REFERENCES auteco_requisitions(id), name TEXT NOT NULL, mime TEXT NOT NULL, bytes BYTEA NOT NULL
 );
 `;
+function fulfillment(data){
+  const lines=data.lines.filter(l=>l.stage!=="retirada" && Number(l.requested)>0);
+  if(!lines.length)return "";
+  if(data.replenishment)return lines.every(l=>l.stage==="recibida")?"Cerrada · recibida en almacén":"";
+  if(lines.every(l=>Number(l.issued)>=Number(l.requested)))return "Surtida a planta";
+  return lines.some(l=>Number(l.issued)>0)?"Surtido parcial":"";
+}
 function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
   qr.register(router,{pool,wrap,assert,text,transaction});
   const requester=req=>["admin","almacen"].includes(req.user.role)||req.floorSupervisor;
@@ -67,11 +74,11 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
       AND r.approved_at IS NOT NULL AND r.data->>'status'<>'cancelado' ORDER BY r.folio DESC`)).rows:[];
     const tags=(await pool.query("SELECT * FROM auteco_tool_tags ORDER BY number")).rows;
     const photos=(await pool.query("SELECT id,subject_id FROM auteco_stock_photos WHERE subject='item' ORDER BY created_at DESC")).rows;
-    res.json({items,tasks,tags,photos,legacyOrders,requests:await snapshot(pool)});
+    res.json({items,tasks,tags,photos,legacyOrders,requests:(await snapshot(pool)).map(r=>({...r,fulfillment:fulfillment(r.data)}))});
   }));
   router.get("/procurement/mine",wrap(async(req,res)=>{
-    const {rows}=await pool.query("SELECT id,folio,data->>'area' AS area,data->>'unit' AS unit FROM auteco_requisitions WHERE created_by=$1 AND retired_at IS NULL ORDER BY folio DESC",[req.user.id]);
-    res.json(rows);
+    const {rows}=await pool.query("SELECT id,folio,data FROM auteco_requisitions WHERE created_by=$1 AND retired_at IS NULL ORDER BY folio DESC",[req.user.id]);
+    res.json(rows.map(r=>({id:r.id,folio:r.folio,area:r.data.area,unit:r.data.unit,fulfillment:fulfillment(r.data)})));
   }));
   router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
     const shared=buyer(req)||requester(req);
@@ -79,7 +86,7 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     const row=(await pool.query("SELECT id,folio,requester,created_at,data FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL"+(shared?"":" AND created_by=$2"),shared?[req.params.id]:[req.params.id,req.user.id])).rows[0];
     assert(row,"Requisición inexistente.",404);
     const {area,unit,needed,lines}=row.data;
-    res.json({...row,data:{area,unit,needed,lines:lines.map(({name,unit,requested,stage,quote,orderRef})=>({name,unit,requested,stage,quote,orderRef}))}});
+    res.json({...row,fulfillment:fulfillment(row.data),data:{area,unit,needed,lines:lines.map(({name,unit,requested,stage,quote,orderRef})=>({name,unit,requested,stage,quote,orderRef}))}});
   }));
   router.post("/procurement",wrap(async(req,res)=>{
     assert(requester(req)||req.user.role==="produccion","Solo Producción, Almacén, Admin o Supervisor pueden solicitar.",403);
