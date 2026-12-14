@@ -507,7 +507,7 @@ function register(app, { pool, authRequired }) {
               )
             ).rowCount);
         if(req.user.role==="produccion" && !req.floorSupervisor){
-          const permitted=req.method==="GET" && ["/bootstrap","/procurement"].includes(req.path) ||
+          const permitted=req.method==="GET" && (["/bootstrap","/procurement","/procurement/mine"].includes(req.path) || /^\/procurement\/[^/]+\/pdf$/.test(req.path)) ||
             req.method==="POST" && req.path==="/procurement";
           if(!permitted)return res.status(403).json({error:"Producción tiene acceso al turno de hoy."});
         }

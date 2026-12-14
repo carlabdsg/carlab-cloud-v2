@@ -532,7 +532,7 @@
     if(!stations.includes(S.shiftStation))S.shiftStation="";
     const rows=shiftRows();
     return heading("Hoy en planta",esc(fmt(shift.day))+" · "+rows.length+" actividades",
-      rows.length?btn("Descargar plan PDF","shift-pdf","","primary"):"")+
+      (rows.length?btn("Descargar plan PDF","shift-pdf","","primary"):"")+btn("Mis requisiciones","production-requests"))+
       field("shiftStation","Estación de trabajo",S.shiftStation,{items:[["","Todas las estaciones"],...stations]})+
       '<div class="ticket-grid">'+rows.map(t=>'<article class="work-ticket"><header><small>'+esc(t.station+" · "+t.unit+" · HR-"+t.folio)+'</small>'+status(t.status)+'</header><h3>'+esc(t.title)+'</h3>'+line("Técnico · "+t.technician)+(t.step?line("Paso "+t.step):"")+(t.instructions?line(t.instructions):"")+(t.status==="bloqueado"?line(t.reason||"Bloqueada"):"")+
         (!["liberado","inspeccion"].includes(t.status)?btn("Solicitar material","rq-new",'data-task="'+esc(t.id)+'"'):"")+'</article>').join("")+'</div>'+(!rows.length?line("Sin actividades programadas ni en proceso para hoy."):"");
@@ -548,9 +548,10 @@
     return '<nav class="wh-launch" aria-label="Panel de producción">'+btn("Hoy en planta","floor-filter",'data-filter="today"')+btn("Semana de trabajo","floor-filter",'data-filter="week"')+btn("Solicitar material","rq-new","","primary")+btn("Mis solicitudes","production-requests")+'</nav>';
   }
   async function productionRequests(){
-    const ctx=await api("/procurement");
-    const cards=ctx.requests.map(r=>'<article class="work-ticket"><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small><h3>'+esc(r.data.area)+'</h3>'+r.data.lines.map(l=>line(l.name+" · "+(rqStages[l.stage]||l.stage))+line("Pedido a planta "+l.requested+" · Reservado "+l.reserved+" · Faltante inicial "+l.shortage+" · Recibido "+l.received+" · Surtido "+l.issued+" "+l.unit)+(l.promised?line("Entrega prometida "+fmt(l.promised)):"")).join("")+'</article>').join("");
-    dialog("Mis solicitudes",'<div class="ticket-grid">'+cards+'</div>'+(cards?"":line("Todavía no has enviado requisiciones."))+btn("Solicitar material","rq-new","","primary"));
+    const requests=await api("/procurement/mine");
+    const cards=requests.map(r=>'<article class="work-ticket"><small>RQ-'+esc(r.folio)+' · '+esc(r.unit)+'</small><h3>'+esc(r.area)+'</h3>'+btn("Descargar orden PDF","rq-pdf",'data-rq="'+esc(r.id)+'"',"primary")+'</article>').join("");
+    dialog("Mis requisiciones",'<div class="ticket-grid">'+cards+'</div>'+(cards?"":line("Todavía no has enviado requisiciones.")));
+
   }
   function floorView() {
     const all = filteredTasks(),
@@ -1239,7 +1240,7 @@
       }
       if(rqRole()==="compras" && l.stage==="pendiente")content+=btn("Revisar y autorizar","rq-authorize",data);
       if(rqRole()==="compras" && l.stage==="autorizada")content+=btn("Registrar pedido","rq-order",data);
-      if(e.kind==="order"&&l.quote&&!printed){content+=btn("Imprimir orden","rq-print",data);printed=true;}
+      if(e.kind==="order"&&!printed){content+=btn("Imprimir orden","rq-print",data);printed=true;}
       content+='</section>';
     }
     dialog(esc(e.title),'<div class="wh-record">'+content+'</div>');
@@ -1309,7 +1310,7 @@
         buttons.push(button(q?"Revisar autorización":l.options?.length?"Revisar y autorizar cotización":"Cotizar y autorizar","authorize"),button("Pedir aclaración","clarify"),button("Rechazar compra","reject"));
       }
       if(buyer && l.stage==="autorizada")buttons.push(button("Registrar pedido","order"));
-      if(q && (buyer || rqCanRequest()) && !productionDesk())buttons.push(button("Imprimir orden","print"),button("Descargar PDF","pdf"));
+      if((buyer || rqCanRequest()) && !displayedRequests.has(r.id))buttons.push(button("Imprimir orden","print"),button("Descargar orden PDF","pdf"));
       if(r.data.photo)buttons.push(photoButton(r.data.photo,"Foto de solicitud"));
       if(r.data.attachment)buttons.push(button("Descargar cotización","attachment"));
       if(rqCanRequest() && l.stage==="aclaración")buttons.push(button("Responder aclaración","resubmit"));
@@ -1320,8 +1321,8 @@
       }
       if(S.boot.user.role==="admin" && !displayedRequests.has(r.id)){
         buttons.push(button("Eliminar requisición RQ-"+r.folio,"remove"));
-        displayedRequests.add(r.id);
       }
+      displayedRequests.add(r.id);
       return '<article class="work-ticket"><header><small>RQ-'+esc(r.folio)+' · '+esc(r.data.unit)+'</small>'+status(rqStages[l.stage]||l.stage)+'</header><h3>'+esc(l.name)+'</h3>'+
         (urgent(l)?line("Entrega atrasada · "+fmt(l.promised)):"")+
         line((r.data.replenishment?"Reposición · ":"")+r.data.area+" · Requerido "+fmt(r.data.needed))+
@@ -1339,19 +1340,32 @@
     return head+toolbar+'<div class="ticket-grid">'+cards+'</div>'+(!cards?line("Sin partidas en esta bandeja."):"")+previous;
   }
   function procurementPDF(r,printTab=null){
-    const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"}),lines=r.data.lines.filter(l=>l.quote);
+    const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"}),lines=r.data.lines;
+    const approved=lines.filter(l=>l.quote);
+    const pending=lines.some(l=>["pendiente","aclaración"].includes(l.stage));
+    const state=pending?(approved.length?"AUTORIZACIÓN PARCIAL":"PENDIENTE DE AUTORIZACIÓN"):
+      approved.length?(lines.some(l=>l.stage==="rechazada")?"AUTORIZADA CON PARTIDAS RECHAZADAS":"AUTORIZADA"):
+      lines.every(l=>l.stage==="existencia")?"CUBIERTA EN ALMACÉN":lines.every(l=>l.stage==="retirada")?"REQUISICIÓN RETIRADA":"SIN COMPRA AUTORIZADA";
     if(r.id)drawLabel(doc,"order",r.id,173,6,32);
-    doc.setFontSize(18);doc.text("AUTECO | Orden de compra",14,20);
-    doc.setFontSize(10);doc.text("RQ-"+r.folio+"   |   "+r.data.unit+"   |   "+r.data.area,14,30,{maxWidth:150});
-    doc.autoTable({startY:40,body:[["Solicitó",r.requester,purchaseStamp(r.created_at)],["Fecha requerida",fmt(r.data.needed),"MXN"]]});
-    doc.autoTable({startY:doc.lastAutoTable.finalY+5,head:[["Artículo / proveedor","Presentación","Costo","Importe autorizado"]],body:lines.map(l=>{
-      const q=l.quote;return [l.name+"\n"+q.supplier+(l.orderRef?"\nPedido "+l.orderRef:""),q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
-    })});
-    doc.autoTable({head:[["Partida","Descuento","Flete","IVA","Autorizó / fecha"]],body:lines.map(l=>[l.name,mxn(l.quote.discount),mxn(l.quote.freight),mxn(l.quote.iva),l.quote.actor+"\n"+purchaseStamp(l.quote.at)])});
-    let y=doc.lastAutoTable.finalY+12;if(y>235){doc.addPage();y=25;}
-    doc.text("Total autorizado: "+mxn(lines.reduce((sum,l)=>sum+l.quote.total,0))+" MXN",14,y);
+    doc.setFontSize(18);doc.text("AUTECO | Orden de compra",14,17);
+    doc.setFontSize(11);doc.text(state,14,26);
+    doc.autoTable({startY:40,body:[["Requisición","RQ-"+r.folio,r.data.unit],["Área",r.data.area,"Requerida "+fmt(r.data.needed)],["Solicitó",r.requester,purchaseStamp(r.created_at)]]});
+    doc.autoTable({head:[["Artículo","Solicitado","Estado de la partida"]],body:lines.map(l=>[l.name,l.requested+" "+l.unit,l.quote?"Autorizada":l.stage==="pendiente"?"Pendiente de autorización":rqStages[l.stage]||l.stage])});
+    if(approved.length){
+      doc.autoTable({head:[["Artículo / proveedor","Presentación","Costo","Importe autorizado"]],body:approved.map(l=>{
+        const q=l.quote;return [l.name+"\n"+q.supplier+(l.orderRef?"\nPedido "+l.orderRef:""),q.packs+" × "+q.pack+" "+l.unit,mxn(q.price),mxn(q.total)];
+      })});
+      doc.autoTable({head:[["Partida","Descuento","Flete","IVA","Autorizó / fecha"]],body:approved.map(l=>[l.name,mxn(l.quote.discount),mxn(l.quote.freight),mxn(l.quote.iva),l.quote.actor+"\n"+purchaseStamp(l.quote.at)])});
+    }
+    let y=doc.lastAutoTable.finalY+12;if(y>230){doc.addPage();y=25;}
+    doc.setFontSize(10);
+    doc.text(approved.length?"Total autorizado: "+mxn(approved.reduce((sum,l)=>sum+l.quote.total,0))+" MXN":"Sin importe autorizado por Compras.",14,y);
     doc.text("___________________      ___________________      ___________________",14,y+20);
     doc.text("Solicitante                         Compras                               Almacén",14,y+26);
+    for(let page=1;page<=doc.getNumberOfPages();page++){
+      doc.setPage(page);doc.setFontSize(8);
+      doc.text("RQ-"+r.folio+"   |   "+state,14,274);
+    }
     if(printTab){
       doc.autoPrint();
       const url=URL.createObjectURL(doc.output("blob"));
@@ -1359,16 +1373,23 @@
     }else doc.save("AUTECO_RQ-"+r.folio+".pdf");
   }
   async function procurementAction(action,b){
+    if(action==="pdf"||action==="print"){
+      const tab=action==="print"?window.open("about:blank","_blank"):null;
+      if(tab)tab.opener=null;
+      try{procurementPDF(await api("/procurement/"+encodeURIComponent(b.dataset.rq)+"/pdf"),tab);}
+      catch(error){tab?.close();throw error;}
+      return;
+    }
     if(action==="filter"){S.rqFilter={view:S.view,key:b.dataset.key};render();return;}
     const ctx=productionDesk()?(action==="new"?(S.productionForm=await api("/procurement")):S.productionForm):S.procurement||(S.procurement=await api("/procurement"));
     const stockOptions=[["","Selecciona artículo"],...ctx.items.map(i=>[i.id,i.category+" · "+i.name+" · "+i.unit+" · disponibles "+Number((i.balance-i.reserved).toFixed(3))])];
     const row=()=>'<section class="rq-entry" data-rq-row><div class="rq-entry-head"><strong>Partida</strong>'+btn("Quitar","rq-drop","","small")+'</div>'+
       field("item","Artículo del almacén","",{items:[...stockOptions.slice(0,1),["NEW","＋ Artículo fuera de catálogo"],...stockOptions.slice(1)],required:true})+
       '<fieldset data-rq-custom hidden disabled>'+field("newCategory","Tipo","Insumo",{items:[["Insumo","Material o insumo"],"Herramienta","Refacción"]})+field("newName","Nombre, medida o número de parte","",{required:true})+field("newUnit","Unidad de medida","pieza",{required:true})+'<small class="field full">Al enviar, el artículo se agrega al catálogo con existencia inicial de cero. Si ya existe, se usa su ficha.</small></fieldset>'+
-      field("quantity","Cantidad solicitada","",{type:"number",min:0.001,required:true}).replace('step="0.01"','step="0.001"')+
-      '<details class="rq-terms"><summary>Agregar precios del proveedor</summary>'+field("supplier","Proveedor","")+field("pack","Unidades por presentación",1,{type:"number",min:0.001})+
-      field("packs","Presentaciones cotizadas","",{type:"number",min:0.001})+field("price","Precio por presentación · MXN","",{type:"number",min:0})+
-      field("discount","Descuento · MXN",0,{type:"number",min:0})+field("freight","Flete · MXN",0,{type:"number",min:0})+field("tax","IVA (%)",0,{type:"number",min:0,max:100})+
+      field("quantity","Cantidad solicitada","",{type:"number",step:1,min:1,required:true})+
+      '<details class="rq-terms"><summary>Agregar precios del proveedor</summary>'+field("supplier","Proveedor","")+field("pack","Unidades por presentación",1,{type:"number",step:1,min:1})+
+      field("packs","Presentaciones cotizadas","",{type:"number",step:1,min:1})+field("price","Precio por presentación · MXN","",{type:"number",step:1,min:0})+
+      field("discount","Descuento · MXN",0,{type:"number",step:1,min:0})+field("freight","Flete · MXN",0,{type:"number",step:1,min:0})+field("tax","IVA (%)",0,{type:"number",step:1,min:0,max:100})+
       field("note","Motivo si la cantidad cotizada difiere","")+'</details></section>';
     if(action==="add"){document.querySelector("#rqRows").insertAdjacentHTML("beforeend",row());return;}
     if(action==="drop"){if(document.querySelectorAll("[data-rq-row]").length>1)b.closest("[data-rq-row]").remove();return;}
@@ -1397,7 +1418,10 @@
             const base64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=()=>reject(Error("No se pudo leer la cotización."));reader.readAsDataURL(f);});
             attachment={name:f.name,base64};
           }
-          await api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines,attachment,photo:await photoPayload(fd)}});
+          const created=await api("/procurement",{method:"POST",body:{id:key,purpose:fd.get("purpose"),projectId:fd.get("projectId"),taskId:fd.get("taskId"),needed:fd.get("needed"),area:fd.get("area"),lines,attachment,photo:await photoPayload(fd)}});
+          return ()=>dialog("Requisición RQ-"+esc(created.folio),line(created.data.area+" · "+created.data.unit)+
+            line(created.data.lines.some(l=>l.stage==="pendiente")?"Pendiente de autorización de Compras.":"Solicitud cubierta en almacén.")+
+            btn("Descargar orden PDF","rq-pdf",'data-rq="'+esc(created.id)+'"',"primary"));
         },"Enviar requisición",true);
       const form=document.querySelector("#editForm"), unit=form.elements.projectId,task=form.elements.taskId;
       form.addEventListener("change",event=>{
@@ -1422,19 +1446,12 @@
         ()=>api("/procurement/"+encodeURIComponent(r.id)+"/remove",{method:"POST",body:{version:r.version}}),"Confirmar eliminación",true);
       return;
     }
-    if(action==="pdf"||action==="print"){
-      const tab=action==="print"?window.open("about:blank","_blank"):null;
-      if(tab)tab.opener=null;
-      try{procurementPDF(await api("/procurement/"+r.id+"/pdf"),tab);}
-      catch(error){tab?.close();throw error;}
-      return;
-    }
     if(action==="attachment"){
       const blob=await api("/procurement/"+r.id+"/attachment",{binary:true});
       const url=URL.createObjectURL(blob),link=document.createElement("a");
       link.href=url;link.download=r.data.attachment.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);return;
     }
-    const num=(k,label,v)=>field(k,label,v,{type:"number",required:true,min:0}),str=(k,label,v="")=>field(k,label,v,{required:true});
+    const num=(k,label,v)=>field(k,label,v,{type:"number",required:true,min:["pack","packs"].includes(k)||action==="amend"?1:0,step:["amend","authorize","offer"].includes(action)?1:"any"}),str=(k,label,v="")=>field(k,label,v,{required:true});
     const q=l.options?.[Number(b.dataset.offer)]||l.quote||(action==="authorize"?l.options?.[0]:null)||{},stock=ctx.items.find(i=>i.id===l.item),pack=q.pack||Number(stock?.pack)||1;
     let form,title;
     if(action==="amend"||action==="withdraw"){
@@ -3408,6 +3425,7 @@
       hint = "",
       min = null,
       max = null,
+      step = "0.01",
       disabled = false,
     } = {},
   ) {
@@ -3416,7 +3434,7 @@
       ? `<select ${attrs}>${options(items, value)}</select>`
       : type === "textarea"
         ? `<textarea ${attrs}>${esc(value)}</textarea>`
-        : `<input ${attrs} type="${type}" value="${esc(value)}" ${min !== null ? `min="${min}"` : ""} ${max !== null ? `max="${max}"` : ""} ${type === "number" ? 'step="0.01"' : ""}>`;
+        : `<input ${attrs} type="${type}" value="${esc(value)}" ${min !== null ? `min="${min}"` : ""} ${max !== null ? `max="${max}"` : ""} ${type === "number" ? 'step="'+step+'"' : ""}>`;
     return `<label class="field ${full ? "full" : ""}">${label}${input}${hint ? `<small>${hint}</small>` : ""}</label>`;
   }
   function check(name, label, value) {
@@ -3472,10 +3490,11 @@
         button.disabled = true;
         $("#formError").textContent = "";
         try {
-          await submit(new FormData(form), form);
+          const afterSave=await submit(new FormData(form), form);
           form.dataset.dirty = "false";
           closeDialog();
           await load();
+          if(typeof afterSave==="function")afterSave();
           notify(
             form.dataset.simulation
               ? "Escenario calculado. Revisa las fechas antes de aplicar."

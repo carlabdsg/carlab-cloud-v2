@@ -24,6 +24,12 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     assert(new RegExp("^\\d{1,8}(\\.\\d{1,"+places+"})?$").test(String(value)),"Cantidad o importe inválido.");
     const n=Number(value);assert(!positive || n>0,"La cantidad debe ser mayor que cero.");return n;
   }
+  function whole(value,positive=false){
+    assert(/^\d{1,8}$/.test(String(value)),"Escribe un número entero de hasta 8 dígitos.");
+    const n=Number(value);
+    assert(!positive || n>0,"La cantidad debe ser mayor que cero.");
+    return n;
+  }
   const qty=n=>Math.round(n*1000)/1000;
   const money=n=>Math.round((n+Number.EPSILON)*100)/100;
   function attachment(file){
@@ -63,12 +69,17 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
     const photos=(await pool.query("SELECT id,subject_id FROM auteco_stock_photos WHERE subject='item' ORDER BY created_at DESC")).rows;
     res.json({items,tasks,tags,photos,legacyOrders,requests:await snapshot(pool)});
   }));
+  router.get("/procurement/mine",wrap(async(req,res)=>{
+    const {rows}=await pool.query("SELECT id,folio,data->>'area' AS area,data->>'unit' AS unit FROM auteco_requisitions WHERE created_by=$1 AND retired_at IS NULL ORDER BY folio DESC",[req.user.id]);
+    res.json(rows);
+  }));
   router.get("/procurement/:id/pdf",wrap(async(req,res)=>{
-    assert(buyer(req)||requester(req),"Acceso reservado a Compras, Almacén, Admin y Supervisor.",403);
-    const row=(await pool.query("SELECT * FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL",[req.params.id])).rows[0];
+    const shared=buyer(req)||requester(req);
+    assert(shared || req.user.role==="produccion","Acceso reservado.",403);
+    const row=(await pool.query("SELECT id,folio,requester,created_at,data FROM auteco_requisitions WHERE id=$1 AND retired_at IS NULL"+(shared?"":" AND created_by=$2"),shared?[req.params.id]:[req.params.id,req.user.id])).rows[0];
     assert(row,"Requisición inexistente.",404);
-    assert(row.data.lines.some(l=>l.quote),"Sin partidas autorizadas.",409);
-    res.json(row);
+    const {area,unit,needed,lines}=row.data;
+    res.json({...row,data:{area,unit,needed,lines:lines.map(({name,unit,requested,stage,quote,orderRef})=>({name,unit,requested,stage,quote,orderRef}))}});
   }));
   router.post("/procurement",wrap(async(req,res)=>{
     assert(requester(req)||req.user.role==="produccion","Solo Producción, Almacén, Admin o Supervisor pueden solicitar.",403);
@@ -108,15 +119,15 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
       const rows=(await db.query("SELECT * FROM auteco_stock_items WHERE id=ANY($1::text[]) ORDER BY id FOR UPDATE",[ids])).rows;
       const lines=[];
       for(const [index,raw] of b.lines.entries()){
-        const item=rows.find(i=>i.id===ids[index]), requested=decimal(raw.quantity,3,true);
+        const item=rows.find(i=>i.id===ids[index]), requested=whole(raw.quantity,true);
         assert(item,"Artículo fuera del catálogo.");
         assert(item.category!=="Herramienta"||Number.isInteger(requested),"Solicita herramientas por pieza.");
         const reserved=replenishment?0:Math.min(requested,qty(item.balance-item.reserved));
         await db.query("UPDATE auteco_stock_items SET reserved=reserved+$2 WHERE id=$1",[item.id,reserved]);
         lines.push({id:randomUUID(),item:item.id,name:item.name,unit:item.unit,category:item.category,requested,reserved,shortage:qty(requested-reserved),stage:reserved===requested?"existencia":"pendiente",received:0,issued:0,returned:0,history:[]});
         if(raw.offer && requested>reserved){
-          const o=raw.offer,pack=decimal(o.pack,3,true),packs=decimal(o.packs,3,true),price=decimal(o.price,2);
-          const discount=decimal(o.discount,2),freight=decimal(o.freight,2),tax=decimal(o.tax,2),subtotal=money(price*packs),ordered=qty(packs*pack);
+          const o=raw.offer,pack=whole(o.pack,true),packs=whole(o.packs,true),price=whole(o.price);
+          const discount=whole(o.discount),freight=whole(o.freight),tax=whole(o.tax),subtotal=money(price*packs),ordered=qty(packs*pack);
           assert(ordered>0 && ordered<=100000000 && subtotal<=1000000000 && tax<=100 && discount<=subtotal && (item.category!=="Herramienta"||Number.isInteger(ordered)),"Revisa los importes y la cantidad cotizada.");
           const base=money(subtotal-discount+freight),iva=money(base*tax/100);
           lines.at(-1).options=[{supplier:required(o.supplier,160),pack,packs,price,discount,freight,tax,subtotal,iva,ordered,total:money(base+iva),actor:req.user.nombre,at:new Date().toISOString(),note:text(o.note||"",500)}];
@@ -161,7 +172,7 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
       if(action==="amend" || action==="withdraw"){
         assert(!l.issued && !l.received && !l.orderRef && l.stage!=="retirada","Solo puedes corregir una partida antes del pedido o surtido.",409);
         const item=(await db.query("SELECT balance,reserved FROM auteco_stock_items WHERE id=$1 FOR UPDATE",[l.item])).rows[0];
-        const requested=action==="amend"?decimal(b.quantity,3,true):0;
+        const requested=action==="amend"?whole(b.quantity,true):0;
         assert(l.category!=="Herramienta" || Number.isInteger(requested),"Las herramientas se cuentan por pieza.");
         note=required(b.note,500)+" · "+l.requested+" → "+requested+" "+l.unit;
         const reserved=row.data.replenishment?0:Math.min(requested,qty(item.balance-item.reserved+l.reserved));
@@ -171,8 +182,8 @@ function register(router,{pool,wrap,assert,text,date,transaction,getProject}){
         delete l.quote;l.options=[];
       }else if(action==="authorize" || action==="offer"){
         assert(["pendiente","autorizada"].includes(l.stage),"La partida ya fue procesada.",409);
-        const packs=decimal(b.packs,3,true),pack=decimal(b.pack,3,true),price=decimal(b.price,2);
-        const ordered=qty(pack*packs),discount=decimal(b.discount,2),freight=decimal(b.freight,2),tax=decimal(b.tax,2);
+        const packs=whole(b.packs,true),pack=whole(b.pack,true),price=whole(b.price);
+        const ordered=qty(pack*packs),discount=whole(b.discount),freight=whole(b.freight),tax=whole(b.tax);
         const subtotal=money(price*packs);
         assert(ordered>0 && ordered<=100000000 && subtotal<=1000000000 && discount<=subtotal && tax<=100 && (l.category!=="Herramienta"||Number.isInteger(ordered)),"Revisa cantidades, descuento e IVA.");
         note=ordered!==l.shortage?required(b.note,500):text(b.note||"",500);
