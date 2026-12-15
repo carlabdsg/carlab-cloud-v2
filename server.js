@@ -29,7 +29,7 @@ const TWILIO_TEMPLATE_SUPERVISOR_REPORTE = process.env.TWILIO_TEMPLATE_SUPERVISO
 const ROLE_SUPERVISOR_FLOTAS = 'supervisor_flotas';
 const SUPERVISOR_ROLES = ['supervisor', ROLE_SUPERVISOR_FLOTAS];
 const BOARD_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
-const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS,'ingenieria','produccion','tecnico','directivo','compras','almacen'];
+const ALL_MANAGED_ROLES = ['admin','operador','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS,'ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'];
 const FLEET_ALLOWED_ROLES = ['admin','operativo','supervisor', ROLE_SUPERVISOR_FLOTAS];
 
 if (!DATABASE_URL) {
@@ -126,7 +126,7 @@ app.use('/api', (req, res, next) => {
   let session;
   try { session = jwt.verify(header.startsWith('Bearer ') ? header.slice(7) : '', JWT_SECRET); } catch { return next(); }
   const route = req.originalUrl.split('?')[0];
-  if (['ingenieria','produccion','tecnico','directivo','compras','almacen'].includes(session.role) && !route.startsWith('/api/auteco/') && route.replace(/\/$/, '') !== '/api/auth/me') {
+  if (['ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'].includes(session.role) && !route.startsWith('/api/auteco/') && route.replace(/\/$/, '') !== '/api/auth/me') {
     return authRequired(req, res, next);
   }
   return next();
@@ -982,7 +982,7 @@ async function ensureUsersRoleConstraint() {
   await pool.query(`DO $$ BEGIN
     ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
     ALTER TABLE users ADD CONSTRAINT users_role_check CHECK
-      (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria','produccion','tecnico','directivo','compras','almacen'));
+      (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'));
   END $$;`);
 }
 
@@ -1005,7 +1005,7 @@ async function initDb() {
       nombre TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria','produccion','tecnico','directivo','compras','almacen')),
+      role TEXT NOT NULL CHECK (role IN ('admin','operador','operativo','supervisor','supervisor_flotas','supervisor_ac','ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen')),
       empresa TEXT,
       telefono TEXT,
       activo BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1605,7 +1605,7 @@ app.post('/api/users', authRequired, requireRoles('admin'), async (req, res) => 
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const role = String(req.body.role || '').trim();
-  const empresa = ['ingenieria','produccion','tecnico','directivo','compras','almacen'].includes(role) ? 'auteco' : String(req.body.empresa || '').trim();
+  const empresa = ['ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'].includes(role) ? 'auteco' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !password || !ALL_MANAGED_ROLES.includes(role)) {
@@ -1641,7 +1641,7 @@ app.patch('/api/users/:id', authRequired, requireRoles('admin'), async (req, res
   const email = String(req.body.email || '').trim().toLowerCase();
   const role = String(req.body.role || '').trim();
   const password = String(req.body.password || '');
-  const empresa = ['ingenieria','produccion','tecnico','directivo','compras','almacen'].includes(role) ? 'auteco' : String(req.body.empresa || '').trim();
+  const empresa = ['ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'].includes(role) ? 'auteco' : String(req.body.empresa || '').trim();
   const telefono = String(req.body.telefono || '').trim();
 
   if (!nombre || !email || !ALL_MANAGED_ROLES.includes(role)) {
