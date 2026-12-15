@@ -524,6 +524,11 @@
       openUnit()
     )
       actions.push(btn("Eliminar", "task-remove", idAttr, "small"));
+    const due=d.end||d.start;
+    if(S.view==="tasks" && openUnit() && (S.boot.floorSupervisor||S.boot.user.role==="admin") &&
+       ["pendiente","programado","en_proceso","bloqueado"].includes(d.status) && due && due<=today())
+      actions.push(btn("Reprogramar","route-reschedule",idAttr,"small primary"));
+    if(d.rescheduleReason)readiness+=line("Última reprogramación · "+d.rescheduleReason);
     if ((S.boot.floorSupervisor || S.boot.user.role==="admin") && d.status!=="cancelado" && openUnit())
       actions.push(btn("Registrar insumo utilizado","route-usage",idAttr,"small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
@@ -4414,6 +4419,16 @@
         S.directionPriority = "";
         S.view = "attention";
         await load(b.dataset.id);
+        return;
+      }
+      if(a==="route-reschedule"){
+        const r=find(b.dataset.id),due=r.data.end||r.data.start;
+        const tomorrow=new Date(Date.parse(today())+86400000).toISOString().slice(0,10);
+        const count=records("task").filter(({data:d})=>["pendiente","programado","en_proceso","bloqueado"].includes(d.status)&&(d.end||d.start)>=due).length;
+        plantForm("Reprogramar HR-"+esc(r.folio),line(r.data.title+" · "+fmt(due)+" → "+fmt(tomorrow))+
+          line("Se moverán "+count+" actividades pendientes de "+data().unit+" con vencimiento desde el "+fmt(due)+", conservando la separación entre sus fechas.")+
+          field("reason","Motivo de la reprogramación","",{type:"textarea",required:true,full:true}),
+          fd=>api("/projects/"+S.projectId+"/reschedule",{method:"POST",body:{task:r.id,version:r.version,reason:fd.get("reason")}}),"Confirmar reprogramación",true);
         return;
       }
       if(a==="route-usage"){

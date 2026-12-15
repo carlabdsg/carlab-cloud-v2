@@ -489,7 +489,7 @@ function register(app, { pool, authRequired }) {
         res.status(403).json({error:"Dirección Corporativa solo puede consultar y descargar."});
     }
     const decide =
-      req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
+      req.method === "POST" && /^\/(?:projects\/[^/]+\/reschedule|quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
       (companySupervisor(req.user) && (/^\/procurement(?:\/|$)/.test(req.path) || supervisorRead || decide || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
@@ -1039,6 +1039,46 @@ function register(app, { pool, authRequired }) {
       assert(changed.rowCount,"Existencia insuficiente.",409);
     });
     res.json({id});
+  }));
+  router.post("/projects/:id/reschedule",wrap(async(req,res)=>{
+    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin o Supervisor pueden reprogramar.",403);
+    const reason=text(req.body.reason||"",500).trim();
+    assert(reason,"Escribe el motivo de la reprogramación.");
+    res.json(await transaction(async db=>{
+      const project=await getProject(db,req.params.id,true);
+      assert(!["archivado","liberado"].includes(project.data.status),"Unidad cerrada.",409);
+      const {rows}=await db.query("SELECT id,data,version FROM auteco_records WHERE project_id=$1 AND kind='task' AND retired_at IS NULL ORDER BY id FOR UPDATE",[project.id]);
+      const open=rows.filter(r=>["programado","pendiente","en_proceso","bloqueado"].includes(r.data.status));
+      const selected=open.find(r=>r.id===req.body.task);
+      assert(selected && selected.version===req.body.version,"La actividad cambió. Actualiza la hoja.",409);
+      const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Mazatlan"}).format(new Date());
+      const due=selected.data.end||selected.data.start;
+      assert(due && due<=today,"La actividad todavía no vence.",409);
+      const days=1+(Date.parse(today)-Date.parse(due))/86400000;
+      const shift=value=>new Date(Date.parse(value)+days*86400000).toISOString().slice(0,10);
+      const affected=open.filter(({data})=>(data.end||data.start)>=due);
+      for(const row of affected){
+        const d={...row.data};
+        if(d.start)d.start=shift(d.start);
+        if(d.end)d.end=shift(d.end);
+        if(d.weekCommitments){
+          const monday=value=>{
+            const date=new Date(value+"T12:00:00Z");
+            date.setUTCDate(date.getUTCDate()-(date.getUTCDay()+6)%7);
+            return date.toISOString().slice(0,10);
+          };
+          const prior=monday(row.data.end||row.data.start);
+          const next=monday(d.end||d.start);
+          d.weekCommitments=[...new Set(d.weekCommitments.split(",").map(w=>w===prior?next:w))].join(",");
+        }
+        d.rescheduleReason=reason;
+        await db.query("UPDATE auteco_records SET data=$2,version=version+1,updated_at=now() WHERE id=$1",[row.id,JSON.stringify(d)]);
+        await db.query("DELETE FROM auteco_allocations WHERE task=$1",[row.id]);
+        await audit(db,req,project.id,row.id,"actividad_reprogramada",row.data,d);
+      }
+      await db.query("UPDATE auteco_projects SET updated_at=now() WHERE id=$1",[project.id]);
+      return {count:affected.length};
+    }));
   }));
   router.get("/corporate/:id",wrap(async(req,res)=>{
     assert(["corporativo","admin"].includes(req.user.role),"Acceso reservado.",403);
