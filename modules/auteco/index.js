@@ -474,25 +474,25 @@ function register(app, { pool, authRequired }) {
         : ["/warehouse/items","/warehouse/moves"].includes(req.path));
       return canAccess(req.user) && (read || write) ? next() : res.status(403).json({error:"Acción fuera de tu módulo."});
     }
-    if(req.user.role==="corporativo"){
-      const allowed=req.method==="GET" && (/^\/(bootstrap|corporate\/[^/]+|files\/[^/]+)$/.test(req.path));
-      return canAccess(req.user)&&allowed?next():res.status(403).json({error:"Consulta reservada al panorama corporativo."});
-    }
     if (req.user.role === "directivo") {
       const permitted = /^\/(bootstrap|warehouse(?:\/news)?|direction\/[^/]+|files\/[^/]+)\/?$/.test(req.path);
       return canAccess(req.user) && req.method === "GET" && permitted
         ? next() : res.status(403).json({error: "Directivo tiene acceso de consulta a planta."});
     }
     const supervisorRead =
-      req.method === "GET" &&
+      req.method === "GET" && (
       /^\/(bootstrap|quality(?:\/[^/]+\/photo\/[^/]+)?|projects\/[^/]+|plant\/[^/]+\/(state|reference\/[^/]+)|files\/[^/]+|purchases\/[^/]+)\/?$/.test(
         req.path,
-      );
+      ) || /^\/procurement(?:\/|$)/.test(req.path) || ["/warehouse","/warehouse/news"].includes(req.path));
+    if(req.user.role==="corporativo"){
+      return canAccess(req.user) && supervisorRead ? next() :
+        res.status(403).json({error:"Dirección Corporativa solo puede consultar y descargar."});
+    }
     const decide =
       req.method === "POST" && /^\/(?:quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
-      (companySupervisor(req.user) && (/^\/procurement(?:\/|$)/.test(req.path) || supervisorRead || decide || (req.method === "GET" && ["/warehouse","/warehouse/news"].includes(req.path)) || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
+      (companySupervisor(req.user) && (/^\/procurement(?:\/|$)/.test(req.path) || supervisorRead || decide || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
     )
       return next();
     return res.status(403).json({ error: "Acceso reservado a AUTECO." });
@@ -502,7 +502,7 @@ function register(app, { pool, authRequired }) {
       .then(async () => {
         res.set("Cache-Control", "no-store");
         req.floorSupervisor =
-          companySupervisor(req.user) ||
+          companySupervisor(req.user) || (req.user.role==="corporativo" && req.method==="GET") ||
           (productionProfile(req.user) &&
             !!(
               await pool.query(
@@ -1081,7 +1081,7 @@ function register(app, { pool, authRequired }) {
         const shift=await require("./production-day").shift(pool);
         return res.json({user:{id:req.user.id,role:req.user.role,nombre:req.user.nombre},projects:[],shift});
       }
-      if (["corporativo","compras","almacen"].includes(req.user.role)) {
+      if (["compras","almacen"].includes(req.user.role)) {
         const projects=(await pool.query("SELECT id,data FROM auteco_projects WHERE company='auteco' ORDER BY updated_at DESC")).rows.map(({id,data})=>({id,data:{unit:data.unit,title:data.title,status:data.status}}));
         return res.json({user:{id:req.user.id,role:req.user.role,nombre:req.user.nombre},projects,stages:STAGES});
       }
@@ -1140,7 +1140,8 @@ function register(app, { pool, authRequired }) {
         },
         technicians,
         floorSupervisor: !!req.floorSupervisor,
-        canReviewQuality: !!req.floorSupervisor || req.user.role === "admin",
+        canReadQuality: !!req.floorSupervisor || req.user.role === "admin",
+        canReviewQuality: req.user.role !== "corporativo" && (!!req.floorSupervisor || req.user.role === "admin"),
         canValidate: req.user.role === "admin",
         canPublish: req.user.role === "admin",
         stages: STAGES,
@@ -1907,13 +1908,6 @@ function register(app, { pool, authRequired }) {
         )
       ).rows[0];
       assert(f, "Archivo no encontrado.", 404);
-      if(req.user.role==="corporativo"){
-        const project=await getProject(pool,f.project_id);
-        const model=f.kind==="model" && project.data.activeModelId===f.id;
-        const image=f.kind==="evidence" && ["image/jpeg","image/png","image/webp"].includes(f.mime) &&
-          (await pool.query("SELECT 1 FROM auteco_records WHERE project_id=$1 AND retired_at IS NULL AND kind IN ('task','inspection','change') AND (data->'evidence') ? $2 LIMIT 1",[f.project_id,f.id])).rowCount;
-        assert(model||image,"Archivo fuera del recorrido.",403);
-      }
       if (req.user.role === "directivo") {
         const project = await getProject(pool, f.project_id);
         assert(f.kind === "model" && project.data.activeModelId === f.id, "Solo se puede consultar el simulador publicado.", 403);

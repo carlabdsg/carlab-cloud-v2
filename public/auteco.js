@@ -134,8 +134,19 @@
     "plant-trial",
   ]);
   const canManageRequest = () => S.boot?.user?.role === "admin" || !!S.boot?.floorSupervisor;
+  const corporateReader = () => S.boot?.user?.role === "corporativo";
+  // These controls only navigate, inspect data, or generate local documents.
+  const corporateActions = new Set([
+    "view","menu","refresh","logout","select-project","close","edit","preview","download",
+    "pdf","task-pdf","period","today","date-step","floor-more","floor-filter","floor-open",
+    "qc-open","qc-photo","model-view","fullscreen","plant-open","plant-tab","plant-qr",
+    "plant-photo","plant-reference","plant-passport-pdf","purchase-pdf","buy-filter",
+    "rq-print","rq-pdf","rq-filter","rq-attachment","stock-page","stock-filter","stock-news",
+    "stock-plan","stock-copy","wh-open","wh-search","wh-scan","wh-camera","wh-tools",
+    "wh-photo","wh-label","wh-sheet"
+  ]);
   const btn = (label, action, extra = "", cls = "") =>
-    (action==="purchase-pdf" && !["admin","almacen","compras"].includes(S.boot?.user.role) && !S.boot?.floorSupervisor) || (["purchase-approve","plant-receipt"].includes(action) && S.boot?.user.role!=="compras") || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
+    (corporateReader() && !corporateActions.has(action)) || (action==="purchase-pdf" && !["admin","almacen","compras"].includes(S.boot?.user.role) && !S.boot?.floorSupervisor) || (["purchase-approve","plant-receipt"].includes(action) && S.boot?.user.role!=="compras") || (S.boot?.user.role === "supervisor" && supervisorWriteActions.has(action))
       ? ""
       : `<button type="button" class="${cls}" data-action="${action}" ${extra}>${label}</button>`;
   const opt = (value, label, selected) =>
@@ -158,6 +169,7 @@
     notify.timer = setTimeout(() => (el.className = ""), 6500);
   }
   async function api(path, { method = "GET", body, binary = false } = {}) {
+    if(corporateReader() && method!=="GET")throw Error("Cuenta de solo consulta.");
     const token = localStorage.getItem("carlabToken");
     if (!token) {
       if (qrEntry()||new URLSearchParams(location.search || "").has("almacenqr")) {
@@ -201,7 +213,6 @@
     $("#app")?.setAttribute("aria-busy", "true");
     try {
       const boot = await api("/bootstrap");
-      if(boot.user.role==="corporativo"){location.replace("/auteco-direccion.html");return;}
       if (ticket !== S.loadId) return;
       if(boot.user.role==="produccion" && !boot.floorSupervisor){
         Object.assign(S,{boot,view:"floor",bundle:null,plant:null,warehouse:null,procurement:null,projectId:""});
@@ -227,7 +238,7 @@
       if (
         !S.boot &&
         new URLSearchParams(location.search || "").get("calidad") === "1" &&
-        boot.canReviewQuality
+        (boot.canReadQuality || boot.canReviewQuality)
       )
         S.view = "inspection";
       const whKey=!S.boot && new URLSearchParams(location.search||"").get("almacenqr");
@@ -255,7 +266,7 @@
         ? await Promise.all([
             boot.user.role==="almacen" ? null : boot.user.role === "compras" ? api("/buying-units/"+selected) : boot.user.role === "directivo" ? api("/direction/" + selected) : api("/projects/" + selected),
             desk || boot.user.role === "directivo" ? null : api("/plant/" + selected + "/state"),
-            boot.canReviewQuality && S.view === "inspection"
+            (boot.canReadQuality || boot.canReviewQuality) && S.view === "inspection"
               ? api("/quality")
               : null,
           ])
@@ -320,7 +331,7 @@
       )
       .join(
         "",
-      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/auteco-direccion.html">Panorama corporativo</a><a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" ${u.role==="almacen"||productionDesk()?"hidden":""} aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${productionDesk()||["compras","almacen"].includes(u.role)?"":btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role==="almacen" ? "Almacén · AUTECO" : u.role==="compras" ? "Compras · AUTECO" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
+      )}</nav><div class="side-bottom"><span>CARLAB CLOUD · AUTECO<br>Fabricación y seguimiento operativo</span>${u.role === "admin" ? '<a class="button" href="/auteco-direccion.html">Panorama corporativo</a><a class="button" href="/">Volver a CARLAB</a>' : ""}${btn("Cerrar sesión", "logout")}</div></aside><main class="main"><header class="topbar"><div class="actions">${btn("☰", "menu", 'aria-label="Abrir menú"', "mobile-menu")}<div><div class="eyebrow">CARLAB CLOUD / FABRICACIÓN</div><strong>${esc(NAV.find((n) => n[0] === S.view)?.[2])}</strong></div></div><div class="top-tools"><select id="projectSelect" ${u.role==="almacen"||productionDesk()?"hidden":""} aria-label="Autobús seleccionado">${S.boot.projects.length ? S.boot.projects.map((p) => opt(p.id, p.data.unit + " · " + p.data.title, S.projectId)).join("") : opt("", "Sin autobuses", "")}</select>${productionDesk()||["compras","almacen"].includes(u.role)?"":btn(esc(S.newsLabel || "Avisos"),"stock-news")}${btn("Actualizar", "refresh")}<div class="avatar">${esc((u.nombre || "A").charAt(0).toUpperCase())}</div><span class="session-name"><strong>${esc(u.nombre || "AUTECO")}</strong><br><small>${u.role === "admin" ? "Administración / Calidad / IT" : u.role==="almacen" ? "Almacén · AUTECO" : u.role==="compras" ? "Compras · AUTECO" : u.role === "directivo" ? "Directivo · AUTECO" : isTechnician() ? "Técnico · AUTECO" : corporateReader() ? "Dirección Corporativa · Consulta" : S.boot.floorSupervisor ? "Supervisor · AUTECO" : "Producción · AUTECO"}</small></span></div></header><div class="workspace" id="workspace">${view()}</div></main></div>`;
   }
   function render() {
     try {
@@ -922,7 +933,7 @@
         .filter((s) => s !== "cancelado")
         .map((s) => {
           const rows = filteredTasks().filter((r) => r.data.status === s);
-          return `<section class="lane" data-lane="${s}"><h3>${labels[s]} <span>${rows.length}</span></h3>${rows.map((r) => `<article class="task-card" draggable="${S.boot.user.role !== "supervisor"}" data-drag="${r.id}"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><h3>${esc(r.data.title)}</h3><p>${esc(stageName(r.data.stage))}</p>${status(r.data.priority)}<p>${esc(r.data.blockReason || "")}</p><footer><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}<br>${fmt(r.data.end)}</small>${btn("Abrir", "edit", `data-id="${r.id}"`)}</footer></article>`).join("")}</section>`;
+          return `<section class="lane" data-lane="${s}"><h3>${labels[s]} <span>${rows.length}</span></h3>${rows.map((r) => `<article class="task-card" draggable="${!corporateReader() && S.boot.user.role !== "supervisor"}" data-drag="${r.id}"><span class="unit-number">HR-${String(r.folio).padStart(4, "0")}</span><h3>${esc(r.data.title)}</h3><p>${esc(stageName(r.data.stage))}</p>${status(r.data.priority)}<p>${esc(r.data.blockReason || "")}</p><footer><small>${esc(find(r.data.personId)?.data.title || r.data.owner || "Sin asignar")}<br>${fmt(r.data.end)}</small>${btn("Abrir", "edit", `data-id="${r.id}"`)}</footer></article>`).join("")}</section>`;
         })
         .join("")}</div>`
     );
@@ -1099,6 +1110,7 @@
       },"Enviar a autorización");
   }
   function requestControls(r){
+    if(corporateReader())return btn("Consultar solicitud","edit",'data-id="'+esc(r.id)+'"',"small");
     if(!openUnit() || !canManageRequest()) return "";
     const attr='data-id="'+esc(r.id)+'"';
     return btn("Editar solicitud","buy-edit",attr,"small")+(S.boot.user.role==="admin"?btn("Eliminar solicitud","buy-remove",attr,"small"):"");
@@ -1577,7 +1589,7 @@
                       t.data.end >= a,
                   )
                   .reduce((n, t) => n + t.data.hours, 0);
-              return `<div class="card"><div class="panel-head"><h2>${esc(r.data.title)}</h2>${status(r.data.status)}</div><p class="muted">${esc(r.data.area || "Área por definir")}</p><div class="capacity ${hours > r.data.capacity ? "over" : ""}"><div class="stage-top"><span>${hours} h programadas / ${r.data.capacity} h disponibles</span></div><div class="progress"><i style="width:${Math.min(100, (hours / r.data.capacity) * 100)}%"></i></div></div><p class="muted spaced">${tasks.length} actividades asignadas${hours > r.data.capacity ? " · Sobrecarga detectada" : ""}</p>${btn("Editar integrante", "edit", `data-id="${r.id}"`, "small")}</div>`;
+              return `<div class="card"><div class="panel-head"><h2>${esc(r.data.title)}</h2>${status(r.data.status)}</div><p class="muted">${esc(r.data.area || "Área por definir")}</p><div class="capacity ${hours > r.data.capacity ? "over" : ""}"><div class="stage-top"><span>${hours} h programadas / ${r.data.capacity} h disponibles</span></div><div class="progress"><i style="width:${Math.min(100, (hours / r.data.capacity) * 100)}%"></i></div></div><p class="muted spaced">${tasks.length} actividades asignadas${hours > r.data.capacity ? " · Sobrecarga detectada" : ""}</p>${btn(corporateReader()?"Consultar integrante":"Editar integrante", "edit", `data-id="${r.id}"`, "small")}</div>`;
             })
             .join("")}</div>`
         : noData(
@@ -1712,7 +1724,7 @@
             '</div><div id="qcImage" aria-live="polite"></div>'
           : line("Sin fotos adjuntas.")),
       null,
-      actions ||
+      corporateReader() ? line("Dirección Corporativa · Solo consulta") : actions ||
         line(
           "Cuenta: " +
             (S.boot.user.nombre || "") +
@@ -1759,7 +1771,7 @@
       const key = b.dataset.file;
       panel.dataset.file = key;
       panel.textContent = "Cargando foto…";
-      const path = canReview()
+      const path = (S.boot.canReadQuality || canReview())
         ? "/quality/" + t.id + "/photo/" + key
         : "/files/" + key;
       try {
@@ -1870,7 +1882,7 @@
             ),
           )
         : "") +
-      (!canReview() && kind === "inspection"
+      (!corporateReader() && !canReview() && kind === "inspection"
         ? '<div class="notice">Ingeniería registra inspecciones y evidencias. Supervisor de AUTECO o Admin emite el dictamen y libera las actividades.</div>'
         : "") +
       content
@@ -3330,7 +3342,7 @@
   }
   function warehouseView() {
     const {items=[],moves=[]}=S.warehouse || {};
-    const writable=["admin","almacen"].includes(S.boot.user.role) || S.boot.floorSupervisor;
+    const writable=!corporateReader() && (["admin","almacen"].includes(S.boot.user.role) || S.boot.floorSupervisor);
     const totals=new Map();
     for(const row of S.warehouse?.usage || []) {
       if(!totals.has(row.id)) totals.set(row.id,{name:row.name,unit:row.unit,rows:[],sum:0});
@@ -3534,11 +3546,11 @@
     }
   }
   function formWrap(content, extra = "", quality = false) {
-    if (S.boot?.user.role === "supervisor" && !quality)
+    if (corporateReader() || (S.boot?.user.role === "supervisor" && !quality))
       return (
         '<fieldset disabled class="form-grid">' +
         content +
-        "</fieldset>" +
+        "</fieldset>" + (corporateReader()?extra:"") +
         btn("Cerrar", "close")
       );
     return `<form id="editForm"><div class="form-grid">${content}</div><div id="formError" class="form-error" role="alert"></div><div class="form-footer"><small>Los cambios se guardan al confirmar.<br>Las fechas usan la zona de Mazatlán.</small><div class="actions">${extra}${btn("Cancelar", "close")}<button type="submit" class="primary">Guardar</button></div></div></form>`;
@@ -3551,6 +3563,7 @@
   ];
   const section = (t) => `<div class="section-label">${t}</div>`;
   function filesField(r, kind) {
+    if(corporateReader())return "";
     const list =
       kind === "document" ? r?.data.files || [] : r?.data.evidence || [];
     return (
@@ -3918,8 +3931,12 @@
         filesField(r, kind);
     let extra =
       r && kind === "task" ? btn("PDF", "task-pdf", `data-id="${r.id}"`) : "";
+    if(corporateReader() && r){
+      const attached=r.data.files||r.data.evidence||[];
+      extra+=attached.map(id=>S.bundle.files.find(f=>f.id===id)).filter(Boolean).map(fileRow).join("");
+    }
     dialog(
-      (r ? "Editar" : "Nuevo") +
+      (corporateReader() ? "Consultar" : r ? "Editar" : "Nuevo") +
         " · " +
         {
           task: "Hoja de ruta",
@@ -4355,7 +4372,7 @@
   }
   async function moveTask(id, state) {
     const r = find(id);
-    if (!r || r.data.status === state) return;
+    if (corporateReader() || !r || r.data.status === state) return;
     if (state === "bloqueado") {
       editRecord("task", r, { status: state });
       return;
@@ -4379,6 +4396,7 @@
     const b = e.target.closest("[data-action]");
     if (!b) return;
     const a = b.dataset.action;
+    if(corporateReader() && !corporateActions.has(a))return;
     try {
       if (["direction-filter","direction-priority","direction-model"].includes(a) && allowedView("portfolio")) {
         if (a === "direction-model") {
@@ -4638,6 +4656,7 @@
   });
   document.addEventListener("dragstart", (e) => {
     const c = e.target.closest("[data-drag]");
+    if(corporateReader())return;
     if (c) {
       S.drag = c.dataset.drag;
       e.dataTransfer.setData("text/plain", S.drag);

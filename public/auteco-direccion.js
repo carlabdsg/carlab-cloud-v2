@@ -132,5 +132,5 @@
  $("#full").onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{$("#full").textContent=t("Usa pantalla completa del navegador","Use browser full screen");}};
  $("#exit").onclick=()=>{localStorage.removeItem("carlabToken");location.replace("/");};
  $("#dismiss").onclick=()=>$("#photo").close();$("#photo").onclose=()=>{URL.revokeObjectURL(photoURL);$("#photo img").removeAttribute("src");};
- api("bootstrap").then(b=>{if(!["corporativo","admin"].includes(b.user.role)){location.replace("/auteco.html");return;}$("#unit").innerHTML=b.projects.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.data.unit+" · "+p.data.title)+'</option>').join("");load();}).catch(e=>$("#dashboard").textContent=e.message);
+ api("bootstrap").then(b=>{if(b.user.role!=="admin"){location.replace("/auteco.html");return;}$("#unit").innerHTML=b.projects.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.data.unit+" · "+p.data.title)+'</option>').join("");load();}).catch(e=>$("#dashboard").textContent=e.message);
 })();
