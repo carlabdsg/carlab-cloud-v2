@@ -489,7 +489,7 @@ function register(app, { pool, authRequired }) {
         res.status(403).json({error:"Dirección Corporativa solo puede consultar y descargar."});
     }
     const decide =
-      req.method === "POST" && /^\/(?:projects\/[^/]+\/reschedule|quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
+      req.method === "POST" && /^\/(?:records\/[^/]+\/start|projects\/[^/]+\/reschedule|quality\/[^/]+\/decision|purchases\/[^/]+\/(?:approve|edit|remove))\/?$/.test(req.path);
     if (
       canAccess(req.user) ||
       (companySupervisor(req.user) && (/^\/procurement(?:\/|$)/.test(req.path) || supervisorRead || decide || (req.method === "POST" && ["/warehouse/items","/warehouse/moves"].includes(req.path))))
@@ -612,6 +612,7 @@ function register(app, { pool, authRequired }) {
     user,
     old,
     qualityDecision = false,
+    canAdvanceStep = false,
   ) {
     const tasks = records.filter((r) => r.kind === "task");
     const task = (t) => tasks.find((r) => r.id === t);
@@ -668,7 +669,7 @@ function register(app, { pool, authRequired }) {
       ) {
         const pending = sequence.waiting.get(id);
         assert(
-          pending === undefined,
+          pending === undefined || (canAdvanceStep && entering && !resequencing && d.status==="en_proceso"),
           "Primero debe liberarse el paso " + pending + " de esta estación.",
           409,
         );
@@ -1039,6 +1040,11 @@ function register(app, { pool, authRequired }) {
       assert(changed.rowCount,"Existencia insuficiente.",409);
     });
     res.json({id});
+  }));
+  router.post("/records/:id/start",wrap(async(req,res)=>{
+    assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin o Supervisor pueden iniciar por esta vía.",403);
+    req.body={version:req.body.version,data:{status:"en_proceso",blockReason:""}};
+    res.json(await saveRecord(req,false));
   }));
   router.post("/projects/:id/reschedule",wrap(async(req,res)=>{
     assert(req.user.role==="admin" || req.floorSupervisor,"Solo Admin o Supervisor pueden reprogramar.",403);
@@ -1499,6 +1505,9 @@ function register(app, { pool, authRequired }) {
         assert(old.supervisor_signed && old.data.status==="autorizado","Se requiere una solicitud autorizada sin pedido previo.",409);
       if (req.route.path==="/purchases/:id/quote")
         assert(["solicitado","autorizado"].includes(old.data.status),"Esta solicitud ya no admite cotización.",409);
+      if(req.route.path==="/records/:id/start"){
+        assert(old?.kind==="task" && ["pendiente","programado","bloqueado"].includes(old.data.status),"La actividad no está disponible para iniciar.",409);
+      }
       const kind = old?.kind || req.body.kind,
         id = old?.id || randomUUID();
       assert(
@@ -1556,7 +1565,7 @@ function register(app, { pool, authRequired }) {
         if (invalidateApproval && d.status!=="cancelado")
           d.status = "solicitado";
       }
-      await validateRecord(db, p, records, kind, d, id, req.user, old?.data);
+      await validateRecord(db, p, records, kind, d, id, req.user, old?.data, false, req.user.role==="admin" || !!req.floorSupervisor);
       if (req.body.supply) {
         assert(
           kind === "task" && old && d.status === "bloqueado",

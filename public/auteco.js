@@ -468,6 +468,7 @@
     const waiting =
       task.waitingForStep != null &&
       ["pendiente", "programado", "bloqueado"].includes(d.status);
+    const priorityStart=!corporateReader() && (S.boot.user.role==="admin" || S.boot.floorSupervisor);
     const actions = [];
     const open =
       !["liberado", "cancelado", "inspeccion"].includes(d.status) &&
@@ -476,9 +477,9 @@
       if (["pendiente", "programado", "bloqueado"].includes(d.status))
         actions.push(
           btn(
-            d.status === "bloqueado" ? "Reanudar" : "Iniciar",
-            "floor-state",
-            idAttr + ' data-state="en_proceso"' + (waiting ? " disabled" : ""),
+            waiting && priorityStart ? "Iniciar fuera de secuencia" : d.status === "bloqueado" ? "Reanudar" : "Iniciar",
+            priorityStart ? "floor-start" : "floor-state",
+            idAttr + ' data-state="en_proceso"' + (waiting && !priorityStart ? " disabled" : ""),
             "small primary",
           ),
         );
@@ -533,7 +534,7 @@
       actions.push(btn("Registrar insumo utilizado","route-usage",idAttr,"small"));
     if (!isTechnician() && open && !isCommitted(task) && S.view === "floor")
       actions.push(btn("＋ Semana", "floor-commit", idAttr, "small"));
-    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">Espera la liberación del paso ' + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${readiness}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
+    return `<article class="work-ticket ${esc(d.status)}"><header><small>${d.processOrder ? "Paso " + esc(d.processOrder) + " · " : ""}HR-${esc(task.folio)} · ${esc(d.station || stageName(d.stage))}</small>${status(d.status)}</header><h3>${esc(d.title)}</h3><div class="ticket-track" aria-hidden="true">${[1, 2, 3, 4].map((i) => '<i class="' + (i <= progress ? "done" : "") + '"></i>').join("")}</div><div class="ticket-meta"><span>${esc(isTechnician() ? "Mi tarea" : assignedName(task))}</span><span>${d.end ? "Para " + fmt(d.end) : "Sin fecha final"}</span></div>${d.status === "bloqueado" ? `<p class="ticket-alert">${esc(d.blockReason || "Pendiente de resolución")}${d.blockOwner ? " · Atiende " + esc(d.blockOwner) : ""}</p>` : ""}${parts.length ? `<small class="ticket-material">${parts.length} solicitud(es) pendiente(s) · ${esc(parts.map((r) => r.data.title).join(", "))}</small>` : ""}${waiting ? '<p class="ticket-alert">' + (priorityStart?"Pendiente de liberación: paso ":"Espera la liberación del paso ") + esc(task.waitingForStep) + " de esta estación.</p>" : ""}${readiness}${kitSummary(task.id)}${plantState().targets.some((v) => v.task === task.id && !v.verified_at) ? '<small class="ticket-material">Revisión de ingeniería por verificar</small>' : ""}<footer>${actions.join("")}</footer></article>`;
   }
   function isCommitted(t) {
     return (t.data.weekCommitments || "")
@@ -755,6 +756,7 @@
       return;
     }
     b.disabled = true;
+    if(action==="floor-start")await api("/records/"+r.id+"/start",{method:"POST",body:{version:r.version}});
     if (action === "floor-commit")
       await patch({ weekCommitments: weekStart(S.weekDate || today()) });
     if (action === "floor-state")
