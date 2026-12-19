@@ -778,6 +778,46 @@
           btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
         );
   }
+  const weeklySections=[
+    ["summary","Estado general y prioridad"],["done","Trabajo realizado"],["issues","Incidencias y acciones correctivas"],
+    ["changes","Modificaciones de ingeniería"],["materials","Materiales y herramientas faltantes al preparar el informe"],
+    ["next","Plan de la siguiente semana"],["decisions","Decisiones y responsables"],["review","Evidencias y observaciones de dirección"]
+  ];
+  function weeklyPDF(report){
+    const doc=new window.jspdf.jsPDF({unit:"mm",format:"letter"});
+    doc.setTextColor(32,43,52);doc.setFontSize(10);doc.text("CARLAB   /   AUTECO",16,16);
+    doc.setFontSize(23);doc.text("Informe semanal de fabricación",16,33);
+    doc.autoTable({startY:40,margin:{left:16,right:16},theme:"plain",body:[
+      ["Unidad",report.unit+" · "+report.title],["Periodo",report.week+"  /  "+report.end],
+      ["Elaboró",report.author+" · "+stamp(report.updated_at)]],styles:{fontSize:10,cellPadding:2}});
+    const margin={top:19,bottom:22,left:16,right:16};
+    for(const [key,label] of weeklySections){
+      if(key==="materials"){
+        doc.addPage();doc.setFontSize(18);doc.text("Plan y requerimientos",16,27);
+      }
+      doc.autoTable({startY:key==="materials"?35:doc.lastAutoTable.finalY+5,margin,theme:"plain",head:[[label]],
+        body:(report.content[key]||"Sin información registrada.").split("\n").filter(Boolean).map(s=>[s]),
+        headStyles:{fillColor:[239,241,243],textColor:[36,48,58],fontSize:11,cellPadding:3},
+        styles:{fontSize:10,textColor:[44,49,55],cellPadding:2.5,overflow:"linebreak"}});
+    }
+    for(let i=1;i<=doc.getNumberOfPages();i++){
+      doc.setPage(i);doc.setDrawColor(205);doc.line(16,260,199,260);doc.setFontSize(8);
+      doc.text("CARLAB  /  Dirección operativa    ·    "+report.unit,16,266);
+      doc.text(i+" / "+doc.getNumberOfPages(),199,266,{align:"right"});
+    }
+    doc.save("AUTECO_Informe_semanal_"+report.unit+"_"+report.week+".pdf");
+  }
+  function openWeeklyReport(path,report){
+    const fields=line(report.unit+" · "+report.week+" al "+report.end)+
+      weeklySections.map(([key,label])=>field(key,label,report.content[key],{type:"textarea",full:true})).join("");
+    const exportButton='<button type="submit" value="pdf" class="primary">Guardar y descargar PDF</button>';
+    let exportPDF=false;
+    dialog("Informe semanal",formWrap(fields,exportButton),async fd=>{
+      const saved=await api(path,{method:"POST",body:{version:report.version,content:Object.fromEntries(fd)}});
+      if(exportPDF)weeklyPDF(saved);
+    });
+    $("#editForm").addEventListener("submit",e=>{exportPDF=e.submitter?.value==="pdf";},true);
+  }
   function overview() {
     const m = S.bundle.metrics,
       tasks = records("task"),
@@ -797,6 +837,7 @@
       heading(
         "Cada etapa, bajo control.",
         "Producción, materiales y calidad del autobús seleccionado.",
+        (S.boot.user.role==="admin"?btn("Informe semanal","weekly-report","","primary"):"") +
         btn("Reporte PDF", "pdf") +
           btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
       ) +
@@ -4421,6 +4462,12 @@
         S.directionPriority = "";
         S.view = "attention";
         await load(b.dataset.id);
+        return;
+      }
+      if(a==="weekly-report" && S.boot.user.role==="admin"){
+        const project=S.projectId;
+        dialog("Seleccionar semana",formWrap(line(data().unit+" · "+data().title)+field("day","Elige un día de la semana",today(),{type:"date",required:true})).replace('class="primary">Guardar','class="primary">Abrir informe'),
+          async fd=>{const path="/projects/"+encodeURIComponent(project)+"/weekly/"+weekStart(fd.get("day"));const report=await api(path);return ()=>openWeeklyReport(path,report);});
         return;
       }
       if(a==="route-reschedule"){

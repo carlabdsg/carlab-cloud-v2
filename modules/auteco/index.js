@@ -391,6 +391,7 @@ function metrics(
   };
 }
 const procurement=require("./procurement");
+const weeklyReport=require("./weekly-report");
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS auteco_projects(id TEXT PRIMARY KEY, company TEXT NOT NULL DEFAULT 'auteco' CHECK(company='auteco'), data JSONB NOT NULL,version INTEGER NOT NULL DEFAULT 1,created_by TEXT NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),updated_at TIMESTAMPTZ DEFAULT now());
 CREATE UNIQUE INDEX IF NOT EXISTS auteco_project_unit ON auteco_projects(lower(data->>'unit'));
@@ -448,7 +449,7 @@ function register(app, { pool, authRequired }) {
   let readyPromise;
   function ready() {
     if (!readyPromise)
-      readyPromise = pool.query(SCHEMA + plant.schema + procurement.schema).catch((e) => {
+      readyPromise = pool.query(SCHEMA + plant.schema + procurement.schema + weeklyReport.schema).catch((e) => {
         readyPromise = null;
         throw e;
       });
@@ -2216,6 +2217,7 @@ function register(app, { pool, authRequired }) {
     }),
   );
 
+  weeklyReport.register(router,{pool,getProject,wrap,assert});
   procurement.register(router,{pool,wrap,assert,text,date,transaction,getProject});
   plant.registerPlant(router, {
     pool,
