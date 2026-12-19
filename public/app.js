@@ -915,7 +915,7 @@ function switchPanel(panel) {
   if (panel === 'report') window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function showDashboard() {
+function showDashboard() {document.getElementById("weeklyAutecoLink")?.classList.toggle("hidden",state.user?.role!=="admin");
   if (['ingenieria','produccion','tecnico','directivo','corporativo','compras','almacen'].includes(state.user?.role)) { location.replace('/auteco.html'); return; }
   const autecoNav=document.getElementById('navAutecoLink');if(autecoNav){const qc=state.user?.role==='supervisor' && String(state.user.empresa||'').trim().toLowerCase()==='auteco';autecoNav.classList.toggle('hidden',state.user?.role!=='admin'&&!qc);autecoNav.href=qc?'/auteco.html?calidad=1':'/auteco.html';autecoNav.textContent=qc?'AUTECO · Control de calidad':'AUTECO · Producción';}
   els.loginView?.classList.add('hidden'); els.dashboardView?.classList.remove('hidden');

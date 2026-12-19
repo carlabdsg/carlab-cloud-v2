@@ -241,6 +241,7 @@
         (boot.canReadQuality || boot.canReviewQuality)
       )
         S.view = "inspection";
+      const openWeeklyOnLoad=!S.boot && boot.user.role==="admin" && new URLSearchParams(location.search||"").get("informe")==="semanal";
       const whKey=!S.boot && new URLSearchParams(location.search||"").get("almacenqr");
       if(whKey && (["compras","almacen","admin"].includes(boot.user.role)||boot.floorSupervisor))S.view=boot.user.role==="compras"?"buying":"warehouse";
       const desk={compras:"buying",almacen:"warehouse"}[boot.user.role];
@@ -293,6 +294,7 @@
       S.bundle = bundle;
       releaseModel();
       render();
+      if(openWeeklyOnLoad)selectWeeklyReport();
       if(whKey){
         const e=qrEntries().find(e=>e.kind+":"+e.id===whKey);
         if(e)openStockRecord(e);else notify("Etiqueta no disponible para esta cuenta.",true);
@@ -327,7 +329,7 @@
     return `<div class="layout${director || ["portfolio","attention"].includes(S.view) ? " direction-layout" : ""}"><aside class="sidebar" id="sidebar"><div class="brand"><b>AUTECO</b><small>PRODUCTION SYSTEM</small><div class="brand-line"></div></div><nav aria-label="Navegación AUTECO"><div class="nav-label">${director ? "DIRECCIÓN" : "OPERACIÓN"}</div>${ordered
       .map(
         ([v, i, n], idx) =>
-          `${director && v === 'floor' ? '<div class="nav-label">OPERACIÓN</div>' : director && v === 'inspection' || !director && idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : !director && v === 'portfolio' ? '<div class="nav-label">DIRECCIÓN</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${v === "floor" && isTechnician() ? "Mi jornada" : n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}`,
+          `${director && v === 'floor' ? '<div class="nav-label">OPERACIÓN</div>' : director && v === 'inspection' || !director && idx === 8 ? '<div class="nav-label">INGENIERÍA Y CONTROL</div>' : !director && v === 'portfolio' ? '<div class="nav-label">DIRECCIÓN</div>' : ""}${btn(`<span class="nav-symbol" aria-hidden="true">${i}</span>${v === "floor" && isTechnician() ? "Mi jornada" : n}`, "view", `data-view="${v}" aria-current="${S.view === v ? "page" : "false"}"`, S.view === v ? "active" : "")}${v==="floor"?weeklyAccess(true):""}`,
       )
       .join(
         "",
@@ -607,7 +609,7 @@
           : "Actividades asignadas a tu cuenta",
         isTechnician()
           ? ""
-          : plantButton("QR de la unidad", "qr") +
+          : weeklyAccess()+plantButton("QR de la unidad", "qr") +
               btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
       ) +
       `<section class="shift-summary"><div><small>SEMANA DEL ${esc(fmt(weekStart(S.weekDate || now)).toUpperCase())}</small><h2>${released} de ${weekly.length} actividades liberadas</h2><div class="shift-meter"><i style="width:${weekly.length ? (100 * released) / weekly.length : 0}%"></i></div></div><label>Consultar semana<input type="date" id="weekPicker" value="${esc(S.weekDate || now)}"></label></section>
@@ -807,16 +809,30 @@
     }
     doc.save("AUTECO_Informe_semanal_"+report.unit+"_"+report.week+".pdf");
   }
-  function openWeeklyReport(path,report){
-    const fields=line(report.unit+" · "+report.week+" al "+report.end)+
-      weeklySections.map(([key,label])=>field(key,label,report.content[key],{type:"textarea",full:true})).join("");
-    const exportButton='<button type="submit" value="pdf" class="primary">Guardar y descargar PDF</button>';
-    let exportPDF=false;
-    dialog("Informe semanal",formWrap(fields,exportButton),async fd=>{
-      const saved=await api(path,{method:"POST",body:{version:report.version,content:Object.fromEntries(fd)}});
-      if(exportPDF)weeklyPDF(saved);
+  function weeklyAccess(sidebar=false){
+    if(S.boot.user.role!=="admin")return "";
+    const icon=sidebar?'<span class="nav-symbol" aria-hidden="true">▤</span>':"";
+    return btn(icon+"Informe semanal","weekly-report","",sidebar?"":"primary");
+  }
+  function selectWeeklyReport(){
+    if(S.boot.user.role!=="admin")return;
+    if(!S.boot.projects.length){
+      dialog("Informe semanal",line("Registra un autobús en AUTECO para preparar su informe."));
+      return;
+    }
+    const unit=field("unit","Autobús",S.projectId,{required:true,items:S.boot.projects.map(p=>[p.id,p.data.unit+" · "+p.data.title])});
+    const day=field("day","Elige un día de la semana",S.weekDate||today(),{type:"date",required:true});
+    dialog("Informe semanal",formWrap(unit+day).replace('class="primary">Guardar','class="primary">Abrir informe'),async fd=>{
+      const path="/projects/"+encodeURIComponent(fd.get("unit"))+"/weekly/"+weekStart(fd.get("day"));
+      const report=await api(path);
+      return ()=>openWeeklyReport(path,report);
     });
-    $("#editForm").addEventListener("submit",e=>{exportPDF=e.submitter?.value==="pdf";},true);
+  }
+  function openWeeklyReport(path,report){
+    window.openAutecoWeeklyEditor(report,{
+      sections:weeklySections,dialog,esc,download:weeklyPDF,
+      save:content=>api(path,{method:"POST",body:{version:report.version,content}})
+    });
   }
   function overview() {
     const m = S.bundle.metrics,
@@ -837,7 +853,7 @@
       heading(
         "Cada etapa, bajo control.",
         "Producción, materiales y calidad del autobús seleccionado.",
-        (S.boot.user.role==="admin"?btn("Informe semanal","weekly-report","","primary"):"") +
+        weeklyAccess() +
         btn("Reporte PDF", "pdf") +
           btn("+ Hoja de ruta", "new", 'data-kind="task"', "primary"),
       ) +
@@ -4465,9 +4481,7 @@
         return;
       }
       if(a==="weekly-report" && S.boot.user.role==="admin"){
-        const project=S.projectId;
-        dialog("Seleccionar semana",formWrap(line(data().unit+" · "+data().title)+field("day","Elige un día de la semana",today(),{type:"date",required:true})).replace('class="primary">Guardar','class="primary">Abrir informe'),
-          async fd=>{const path="/projects/"+encodeURIComponent(project)+"/weekly/"+weekStart(fd.get("day"));const report=await api(path);return ()=>openWeeklyReport(path,report);});
+        selectWeeklyReport();
         return;
       }
       if(a==="route-reschedule"){
